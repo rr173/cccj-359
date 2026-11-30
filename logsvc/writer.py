@@ -18,6 +18,9 @@ control it precisely (one command per line):
     writehex <hex>    write raw bytes (e.g. split a multi-byte UTF-8 char)
     rotate            rename current file, close it, publish proof, create new
     sleep <seconds>   pause
+    marker <round>    write a monitoring start marker for the round
+    watermark <round> <ms>
+                      write a monitoring watermark (event time >= ms seen)
     quit              flush, close handle and exit (generation stays 'open'
                       in the registry and is resumed on next start)
 
@@ -26,6 +29,7 @@ It prints "READY ..." once started and "OK" after every command.
 
 import argparse
 import hashlib
+import json
 import os
 import sys
 import time
@@ -124,6 +128,22 @@ class LogWriter:
         self.fd.write(data)
         self.fd.flush()
 
+    # -- monitoring protocol helpers -------------------------------------------
+    #
+    # These just emit the documented protocol records; the service owns all
+    # interpretation.  They exist so operators and tests can drive the
+    # protocol without hand-building JSON.  Other JSON shapes (request starts
+    # and ends) are written with ``writeline``.
+
+    def write_marker(self, round_no):
+        self.write((json.dumps({"round": round_no, "kind": "round_start"},
+                               separators=(",", ":")) + "\n").encode())
+
+    def write_watermark(self, round_no, watermark):
+        self.write((json.dumps({"round": round_no, "kind": "watermark",
+                                "watermark": int(watermark)},
+                               separators=(",", ":")) + "\n").encode())
+
     def close(self):
         if self.fd is not None:
             self.fd.flush()
@@ -154,6 +174,11 @@ def main(argv=None):
                 writer.write(bytes.fromhex(arg))
             elif cmd == "rotate":
                 writer.rotate()
+            elif cmd == "marker":
+                writer.write_marker(arg.strip())
+            elif cmd == "watermark":
+                round_no, _, wm = arg.strip().partition(" ")
+                writer.write_watermark(round_no, int(wm))
             elif cmd == "sleep":
                 time.sleep(float(arg))
             elif cmd == "quit":

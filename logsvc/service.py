@@ -129,6 +129,102 @@ CREATE TABLE IF NOT EXISTS evidence_holds (
 );
 CREATE INDEX IF NOT EXISTS idx_evidence_holds_ticket
     ON evidence_holds(ticket_no);
+
+-- --------------------------------------------------------------- monitoring
+-- A monitoring round cross-checks request start events on a gateway source
+-- with request end events on a backend source.  All protocol information is
+-- parsed out of the log streams into these tables, so decisions and delivery
+-- survive rotation, retention of the source files and service restarts.
+CREATE TABLE IF NOT EXISTS monitor_rounds (
+    "round"        TEXT PRIMARY KEY,
+    gateway        TEXT NOT NULL,
+    backend        TEXT NOT NULL,
+    timeout_ms     INTEGER NOT NULL,
+    state          TEXT NOT NULL,   -- waiting | active | gap
+    created_at     REAL NOT NULL,
+    updated_at     REAL NOT NULL,
+    -- acceptance snapshot: reading begins at the indexed tail of each side
+    gw_start_seq   INTEGER NOT NULL,
+    gw_start_idx   INTEGER NOT NULL,
+    be_start_seq   INTEGER NOT NULL,
+    be_start_idx   INTEGER NOT NULL,
+    -- independent per-side read progress (next record to consume)
+    gw_cursor_seq  INTEGER NOT NULL,
+    gw_cursor_idx  INTEGER NOT NULL,
+    be_cursor_seq  INTEGER NOT NULL,
+    be_cursor_idx  INTEGER NOT NULL,
+    -- per-side "round_start" marker records the streams are read after
+    gw_marker_seq  INTEGER,
+    gw_marker_idx  INTEGER,
+    be_marker_seq  INTEGER,
+    be_marker_idx  INTEGER,
+    gw_marker_gen_id TEXT,
+    be_marker_gen_id TEXT,
+    -- highest watermark read inside the gap-free contiguous prefix
+    gw_watermark   INTEGER,
+    be_watermark   INTEGER,
+    -- first unrecoverable coverage gap (monitoring stops deciding beyond it)
+    gap_source     TEXT,
+    gap_gen_id     TEXT,
+    gap_seq        INTEGER,
+    gap_idx        INTEGER,
+    gap_reason     TEXT,
+    gap_at         REAL
+);
+CREATE TABLE IF NOT EXISTS monitor_starts (
+    "round"      TEXT NOT NULL,
+    request_id   TEXT NOT NULL,
+    event_time   INTEGER NOT NULL,
+    source       TEXT NOT NULL,
+    gen_id       TEXT NOT NULL,
+    seq          INTEGER NOT NULL,
+    idx          INTEGER NOT NULL,
+    start_offset INTEGER NOT NULL,
+    end_offset   INTEGER NOT NULL,
+    decided      INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY ("round", request_id)
+);
+CREATE INDEX IF NOT EXISTS idx_monitor_starts_decide
+    ON monitor_starts("round", decided, event_time);
+CREATE TABLE IF NOT EXISTS monitor_ends (
+    "round"     TEXT NOT NULL,
+    request_id  TEXT NOT NULL,
+    event_time  INTEGER NOT NULL,
+    source      TEXT NOT NULL,
+    gen_id      TEXT NOT NULL,
+    seq         INTEGER NOT NULL,
+    idx         INTEGER NOT NULL,
+    PRIMARY KEY ("round", request_id)
+);
+CREATE TABLE IF NOT EXISTS monitor_alerts (
+    alert_id      TEXT PRIMARY KEY,
+    "round"       TEXT NOT NULL,
+    request_id    TEXT NOT NULL,
+    start_time    INTEGER NOT NULL,
+    deadline      INTEGER NOT NULL,
+    gateway_source TEXT NOT NULL,
+    gateway_gen_id TEXT NOT NULL,
+    gateway_seq   INTEGER NOT NULL,
+    gateway_idx   INTEGER NOT NULL,
+    gateway_start INTEGER NOT NULL,
+    gateway_end   INTEGER NOT NULL,
+    created_at    REAL NOT NULL,
+    acked         INTEGER NOT NULL DEFAULT 0,
+    acked_at      REAL,
+    UNIQUE ("round", request_id)
+);
+CREATE INDEX IF NOT EXISTS idx_monitor_alerts_claim
+    ON monitor_alerts("round", acked, created_at, alert_id);
+-- Raw bytes of records that an unfinished round had not consumed yet when
+-- their source file was reclaimed (or found unreadable).  Persisted so a
+-- service restart keeps the information running rounds still need.
+CREATE TABLE IF NOT EXISTS monitor_coverage (
+    gen_id  TEXT NOT NULL,
+    idx     INTEGER NOT NULL,
+    data    BLOB,                 -- NULL: bytes were no longer readable
+    lossy   INTEGER NOT NULL,     -- 1: incomplete bytes / cached hole
+    PRIMARY KEY (gen_id, idx)
+);
 """
 
 OPEN_STATES = ("open", "closed")          # generations that may be served
@@ -139,6 +235,14 @@ GONE_STATES = ("deleting", "deleted", "lost")
 EVIDENCE_BILLED_STATES = ("pending", "sealing", "sealed")
 EVIDENCE_HOLDING_STATES = ("pending", "sealing")   # pin source generations
 EVIDENCE_TERMINAL_STATES = ("sealed", "failed", "deleted")
+
+# Monitoring: per-side information that was consumed while its generation
+# file was available.  It is cached in ``coverage`` so a later "lost"
+# generation does not erase what was already reliably received.
+MON_COVERAGE_CAP = 50000
+MON_MAX_ALERT_BATCH = 500
+MON_KIND_START = "round_start"
+MON_KIND_WATERMARK = "watermark"
 
 
 def _canon_ranges(ranges):
@@ -263,6 +367,12 @@ def _verify_handle_proof(fh, g, chunk):
 
 
 
+def _coverage_usable(cov, idx):
+    """True when cached coverage for a reclaimed record holds full bytes."""
+    entry = cov.get(idx)
+    return entry is not None and entry[0] is not None and not entry[1]
+
+
 def sha256_file(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -292,6 +402,8 @@ class LogService:
         self.readers_lock = threading.Lock()
         self.verified_cache = set()            # gen_ids verified this run
         self._verify_failures = {}             # gen_id -> (count, path, inode)
+        self._read_retries = {}                # (gen_id, idx) -> attempts
+        self._coverage_cache = {}              # gen_id -> {idx: (line, lossy)}
         # evidence sealing: bundles live next to the service database unless
         # an explicit directory is given.
         self.evidence_dir = os.path.abspath(
@@ -306,8 +418,12 @@ class LogService:
         self._seal_wakeup = threading.Event()
         self._seal_stop = threading.Event()
         self._seal_thread = None
+        self._mon_stop = None
+        self._mon_wakeup = threading.Event()
+        self._mon_thread = None
         self._startup()
         self._start_sealer()
+        self._start_monitor()
 
     # ------------------------------------------------------------------ util
 
@@ -348,10 +464,17 @@ class LogService:
                     pass
 
     def close(self):
-        """Stop the background sealer (used by tests / embeddings)."""
+        """Stop the background workers (used by tests / embeddings)."""
         self._seal_stop.set()
         self._seal_wakeup.set()
+        mon_stop = getattr(self, "_mon_stop", None)
+        if mon_stop is not None:
+            mon_stop.set()
+            self._mon_wakeup.set()
         t = self._seal_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=10)
+        t = getattr(self, "_mon_thread", None)
         if t is not None and t.is_alive():
             t.join(timeout=10)
 
@@ -616,6 +739,10 @@ class LogService:
     def _mark_lost(self, g, why):
         print("generation %s (%s) marked lost: %s" % (g["gen_id"], g["path"], why),
               flush=True)
+        # Whatever bytes are still readable may already have been consumed by
+        # a monitoring round; keep them so a lost file does not erase data
+        # that was reliably received.
+        self._capture_monitor_coverage(g)
         with self.lock:
             self.db.execute("UPDATE generations SET state='lost' WHERE gen_id=?",
                             (g["gen_id"],))
@@ -851,6 +978,10 @@ class LogService:
                                       "size": victim["size"]})
 
     def _delete_file_and_mark(self, g):
+        # Remember bytes of generations that a monitoring round may still
+        # need before the real file disappears: monitoring decisions must
+        # survive normal retention of source files.
+        self._capture_monitor_coverage(g)
         try:
             os.unlink(g["path"])  # real file deletion, not just DB hiding
         except FileNotFoundError:
@@ -859,6 +990,38 @@ class LogService:
             self.db.execute(
                 "UPDATE generations SET state='deleted' WHERE gen_id=?",
                 (g["gen_id"],))
+
+    def _capture_monitor_coverage(self, g):
+        """Cache exactly what unfinished monitoring rounds have not consumed
+        yet, so reclaiming the file cannot erase information they need."""
+        with self.lock:
+            rounds = [dict(r) for r in self.db.execute(
+                "SELECT \"round\", gateway, backend, gw_cursor_seq,"
+                " gw_cursor_idx, be_cursor_seq, be_cursor_idx"
+                " FROM monitor_rounds WHERE state IN ('waiting','active')"
+                " AND gap_source IS NULL").fetchall()]
+            g = dict(self.db.execute(
+                "SELECT * FROM generations WHERE gen_id=?",
+                (g["gen_id"],)).fetchone())
+            starts = []
+            for r in rounds:
+                sides = []
+                if r["gateway"] == g["source"]:
+                    sides.append((r["gw_cursor_seq"], r["gw_cursor_idx"]))
+                if r["backend"] == g["source"]:
+                    sides.append((r["be_cursor_seq"], r["be_cursor_idx"]))
+                for cseq, cidx in sides:
+                    if cseq < g["seq"]:
+                        starts.append(0)
+                    elif cseq == g["seq"]:
+                        rec = self.db.execute(
+                            "SELECT start FROM records WHERE gen_id=? AND idx=?",
+                            (g["gen_id"], cidx)).fetchone()
+                        starts.append(rec["start"] if rec is not None
+                                      else g["indexed_bytes"])
+                    # cseq > g["seq"]: this generation is already fully past
+        if starts and min(starts) < g["indexed_bytes"]:
+            self._cache_coverage_region(g, min(starts), g["indexed_bytes"])
 
     # --------------------------------------------------------------- evidence
 
@@ -1355,7 +1518,880 @@ class LogService:
                 self.db.execute("ROLLBACK")
                 raise
 
-    # ---------------------------------------------------------------- status
+    # ------------------------------------------------------------- monitoring
+    #
+    # A monitoring round reads two *different* configured sources: request
+    # start events from the gateway and request end events from the backend.
+    # Both sides are read independently from the indexed tail captured when
+    # the round was accepted; every side must first produce its own
+    # ``kind=round_start`` marker carrying the round number, and only records
+    # after that marker are used.  Watermarks advance per side; a start is
+    # decided only when the contiguous watermark prefix of BOTH sides has
+    # reached its deadline (start + timeout).  All parsed protocol data is
+    # persisted, so decisions and alert delivery survive rotation, retention,
+    # restarts and source-file loss.
+
+    # -- coverage cache: information already reliably received -----------------
+
+    def _cache_coverage_region(self, g, start, end):
+        """Remember every indexed record of ``g`` in ``[start, end)`` before
+        the file is deleted.  Bytes that cannot be read (lost/replaced file)
+        are remembered as holes so a consumer sees a coverage gap, never
+        silently skipped data."""
+        gen_id = g["gen_id"]
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT idx, start, \"end\" AS e FROM records WHERE gen_id=?"
+                " AND \"end\">? AND start<? ORDER BY idx",
+                (gen_id, start, end)).fetchall()
+        if not rows:
+            return
+        try:
+            fh = open(g["path"], "rb")
+        except OSError:
+            fh = None
+        cache = self._coverage_cache.setdefault(gen_id, {})
+        stored = []
+        try:
+            for r in rows:
+                s, e = max(r["start"], start), min(r["e"], end)
+                line = None
+                if fh is not None:
+                    try:
+                        if os.fstat(fh.fileno()).st_ino == g["inode"]:
+                            fh.seek(s)
+                            line = fh.read(e - s)
+                    except (OSError, ValueError):
+                        line = None
+                lossy = line is None or s != r["start"] or e != r["e"]
+                cache[int(r["idx"])] = (line, lossy)
+                stored.append((gen_id, int(r["idx"]), line,
+                               1 if lossy else 0))
+        finally:
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+        if stored:
+            with self.lock:
+                self.db.executemany(
+                    "INSERT OR REPLACE INTO monitor_coverage(gen_id, idx, data,"
+                    " lossy) VALUES (?,?,?,?)", stored)
+        while len(cache) > MON_COVERAGE_CAP:
+            cache.pop(min(cache))
+
+    def _coverage_of(self, gen_id):
+        """{idx: (bytes|None, lossy)} for every indexed record of ``gen_id``
+        that is still available (file present or cached before reclamation)."""
+        with self.lock:
+            g = self.db.execute(
+                "SELECT * FROM generations WHERE gen_id=?", (gen_id,)).fetchone()
+            if g is None:
+                return {}
+            g = dict(g)
+            rows = self.db.execute(
+                "SELECT idx, start, \"end\" AS e FROM records WHERE gen_id=?"
+                " ORDER BY idx", (gen_id,)).fetchall()
+        cache = self._coverage_cache.get(gen_id, {})
+        out = {}
+        fh = None
+        if g["state"] not in ("lost",):
+            try:
+                fh = open(g["path"], "rb")
+                if os.fstat(fh.fileno()).st_ino != g["inode"]:
+                    fh.close()
+                    fh = None
+            except OSError:
+                fh = None
+        try:
+            for r in rows:
+                idx = int(r["idx"])
+                if fh is not None:
+                    try:
+                        fh.seek(r["start"])
+                        line = fh.read(r["e"] - r["start"])
+                        if len(line) == r["e"] - r["start"]:
+                            out[idx] = (line, False)
+                            continue
+                    except (OSError, ValueError):
+                        pass
+                if idx in cache:
+                    out[idx] = cache[idx]
+        finally:
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+        missing = [int(r["idx"]) for r in rows if int(r["idx"]) not in out]
+        if missing:
+            with self.lock:
+                for row in self.db.execute(
+                        "SELECT idx, data, lossy FROM monitor_coverage"
+                        " WHERE gen_id=?", (gen_id,)).fetchall():
+                    idx = int(row["idx"])
+                    if idx not in out:
+                        out[idx] = (None if row["data"] is None
+                                    else bytes(row["data"]),
+                                    1 if row["lossy"] else 0)
+        return out
+
+    # -- protocol parsing ------------------------------------------------------
+
+    @staticmethod
+    def _parse_log_line(raw):
+        try:
+            obj = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            return None
+        return obj if isinstance(obj, dict) else None
+
+    def _monitor_classify(self, round_row, side, obj):
+        """Classify one JSON object seen on ``side``.  Returns None for lines
+        that belong to another round / other JSON, otherwise
+        ("marker"|"watermark"|"start"|"end", payload)."""
+        if "round" not in obj:
+            return None
+        r = obj["round"]
+        is_ours = (r == round_row["round"] or
+                   (isinstance(r, (int, float)) and not isinstance(r, bool)
+                    and str(r) == round_row["round"]))
+        if not is_ours:
+            return None
+        kind = obj.get("kind")
+        if kind is not None:
+            if kind == MON_KIND_START:
+                return ("marker", {})
+            if kind == MON_KIND_WATERMARK:
+                wm = obj.get("watermark")
+                if isinstance(wm, bool) or not isinstance(wm, int):
+                    return None
+                return ("watermark", {"watermark": wm})
+            return None
+        rid = obj.get("request_id")
+        ts = obj.get("event_time")
+        if not isinstance(rid, str) or not rid:
+            return None
+        if isinstance(ts, bool) or not isinstance(ts, int):
+            return None
+        if "end" in obj:
+            return ("end", {"request_id": rid, "event_time": ts})
+        if side == "gateway" and "start" in obj:
+            return ("start", {"request_id": rid, "event_time": ts})
+        return None
+
+    # -- round lifecycle -------------------------------------------------------
+
+    def _monitor_other_active(self, round_no=None):
+        rows = self.db.execute(
+            "SELECT \"round\", state, gap_source, gap_gen_id, gap_seq, gap_idx,"
+            " gap_reason, gap_at, gw_watermark, be_watermark"
+            " FROM monitor_rounds WHERE state IN ('waiting', 'active')").fetchall()
+        for r in rows:
+            if round_no is None or r["round"] != round_no:
+                return dict(r)
+        return None
+
+    def _round_dict(self, row):
+        row = dict(row)
+        out = {
+            "round": row["round"],
+            "state": row["state"],
+            "gateway": row["gateway"],
+            "backend": row["backend"],
+            "timeout_ms": row["timeout_ms"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "start_position": {
+                "gateway": {"seq": row["gw_start_seq"],
+                            "idx": row["gw_start_idx"]},
+                "backend": {"seq": row["be_start_seq"],
+                            "idx": row["be_start_idx"]}},
+            "read_position": {
+                "gateway": {"seq": row["gw_cursor_seq"],
+                            "idx": row["gw_cursor_idx"]},
+                "backend": {"seq": row["be_cursor_seq"],
+                            "idx": row["be_cursor_idx"]}},
+            "marker": {
+                "gateway": (None if row["gw_marker_seq"] is None else
+                            {"gen_id": row.get("gw_marker_gen_id"),
+                             "seq": row["gw_marker_seq"],
+                             "idx": row["gw_marker_idx"]}),
+                "backend": (None if row["be_marker_seq"] is None else
+                            {"gen_id": row.get("be_marker_gen_id"),
+                             "seq": row["be_marker_seq"],
+                             "idx": row["be_marker_idx"]})},
+            "watermark": {"gateway": row["gw_watermark"],
+                          "backend": row["be_watermark"]},
+        }
+        if row["gap_source"] is not None:
+            out["gap"] = {
+                "source": row["gap_source"],
+                "gen_id": row["gap_gen_id"],
+                "seq": row["gap_seq"],
+                "idx": row["gap_idx"],
+                "reason": row["gap_reason"],
+                "at": row["gap_at"],
+            }
+        return out
+
+    def get_monitor_round(self, round_no):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM monitor_rounds WHERE \"round\"=?",
+                (str(round_no),)).fetchone()
+            if row is None:
+                raise HTTPException(404, "unknown round")
+            return self._round_dict(row)
+
+    def start_monitor_round(self, round_no, gateway, backend, timeout_ms):
+        """Accept (or idempotently return) one monitoring round.  Only one
+        round may run at a time; a same-round/same-parameters retry returns
+        the original state, anything else running concurrently is a 409."""
+        round_no = str(round_no)
+        if not round_no or len(round_no) > 200:
+            raise HTTPException(400, "round must be a non-empty string")
+        if not isinstance(gateway, str) or gateway not in self.sources:
+            raise HTTPException(404, "unknown gateway source: %s" % (gateway,))
+        if not isinstance(backend, str) or backend not in self.sources:
+            raise HTTPException(404, "unknown backend source: %s" % (backend,))
+        if gateway == backend:
+            raise HTTPException(400, "gateway and backend must be different sources")
+        if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) \
+                or timeout_ms <= 0:
+            raise HTTPException(400, "timeout_ms must be a positive integer")
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                row = self.db.execute(
+                    "SELECT * FROM monitor_rounds WHERE \"round\"=?",
+                    (round_no,)).fetchone()
+                if row is not None:
+                    if (row["gateway"] != gateway or row["backend"] != backend
+                            or row["timeout_ms"] != timeout_ms):
+                        raise HTTPException(
+                            409, "round %s already exists with different "
+                                 "parameters" % round_no)
+                    self.db.execute("COMMIT")
+                    return self._round_dict(row), False
+                other = self._monitor_other_active(round_no)
+                if other is not None:
+                    raise HTTPException(
+                        409, "round %s is already running" % other["round"])
+                gw = self._side_tail(gateway)
+                be = self._side_tail(backend)
+                now = time.time()
+                self.db.execute(
+                    "INSERT INTO monitor_rounds(\"round\", gateway, backend,"
+                    " timeout_ms, state, created_at, updated_at, gw_start_seq,"
+                    " gw_start_idx, be_start_seq, be_start_idx, gw_cursor_seq,"
+                    " gw_cursor_idx, be_cursor_seq, be_cursor_idx)"
+                    " VALUES (?,?,?,?, 'waiting', ?,?,?,?,?,?,?,?,?,?)",
+                    (round_no, gateway, backend, timeout_ms, now, now,
+                     gw[0], gw[1], be[0], be[1], gw[0], gw[1], be[0], be[1]))
+                self.db.execute("COMMIT")
+                row = self.db.execute(
+                    "SELECT * FROM monitor_rounds WHERE \"round\"=?",
+                    (round_no,)).fetchone()
+            except HTTPException:
+                self.db.execute("ROLLBACK")
+                raise
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+        self._mon_wakeup.set()
+        return self._round_dict(row), True
+
+    def _side_tail(self, source):
+        """Next unindexed position of a source (resume at the indexed tail)."""
+        row = self.db.execute(
+            "SELECT seq, record_count FROM generations WHERE source=?"
+            " AND state IN ('open','closed') ORDER BY seq DESC LIMIT 1",
+            (source,)).fetchone()
+        return (row["seq"], row["record_count"]) if row else (0, 0)
+
+    # -- delivery --------------------------------------------------------------
+
+    def _alert_dict(self, row):
+        row = dict(row)
+        return {
+            "alert_id": row["alert_id"],
+            "round": row["round"],
+            "request_id": row["request_id"],
+            "start_time": row["start_time"],
+            "deadline": row["deadline"],
+            "gateway_source": row["gateway_source"],
+            "gateway_position": {
+                "source": row["gateway_source"],
+                "gen_id": row["gateway_gen_id"],
+                "seq": row["gateway_seq"],
+                "idx": row["gateway_idx"],
+                "start": row["gateway_start"],
+                "end": row["gateway_end"],
+            },
+            "created_at": row["created_at"],
+            "acked": bool(row["acked"]),
+            "acked_at": row["acked_at"],
+        }
+
+    def claim_monitor_alerts(self, round_no=None, limit=100):
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise HTTPException(400, "limit must be a positive integer")
+        limit = min(limit, MON_MAX_ALERT_BATCH)
+        with self.lock:
+            if round_no is not None:
+                q = ("SELECT * FROM monitor_alerts WHERE \"round\"=? AND acked=0"
+                     " ORDER BY created_at, alert_id LIMIT ?")
+                args = (str(round_no), limit)
+            else:
+                q = ("SELECT * FROM monitor_alerts WHERE acked=0"
+                     " ORDER BY created_at, alert_id LIMIT ?")
+                args = (limit,)
+            rows = self.db.execute(q, args).fetchall()
+            return [self._alert_dict(r) for r in rows]
+
+    def ack_monitor_alerts(self, alert_ids):
+        if not isinstance(alert_ids, list) or not all(
+                isinstance(a, str) and a for a in alert_ids):
+            raise HTTPException(400, "alert_ids must be a list of non-empty strings")
+        out = []
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                for aid in alert_ids:
+                    row = self.db.execute(
+                        "SELECT * FROM monitor_alerts WHERE alert_id=?",
+                        (aid,)).fetchone()
+                    if row is None:
+                        raise HTTPException(404, "unknown alert: %s" % aid)
+                    if not row["acked"]:
+                        self.db.execute(
+                            "UPDATE monitor_alerts SET acked=1, acked_at=?"
+                            " WHERE alert_id=? AND acked=0",
+                            (time.time(), aid))
+                    out.append(self._alert_dict(self.db.execute(
+                        "SELECT * FROM monitor_alerts WHERE alert_id=?",
+                        (aid,)).fetchone()))
+                self.db.execute("COMMIT")
+            except HTTPException:
+                self.db.execute("ROLLBACK")
+                raise
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+        return out
+
+    # -- background thread -----------------------------------------------------
+
+    def _start_monitor(self):
+        self._mon_stop = threading.Event()
+        self._mon_wakeup = threading.Event()
+        self._mon_thread = threading.Thread(
+            target=self._mon_loop, name="monitor", daemon=True)
+        self._mon_thread.start()
+
+    def _mon_loop(self):
+        while not self._mon_stop.is_set():
+            self._mon_wakeup.wait(timeout=self.scan_interval)
+            self._mon_wakeup.clear()
+            if self._mon_stop.is_set():
+                break
+            try:
+                self.monitor_step()
+            except Exception as exc:  # noqa: BLE001 - keep the thread alive
+                print("monitor error: %r" % (exc,), flush=True)
+
+    def monitor_step(self):
+        """One pass over every unfinished round.  Safe to call concurrently
+        with the scanner; DB access is serialized by ``self.lock``."""
+        with self.lock:
+            rounds = [dict(r) for r in self.db.execute(
+                "SELECT * FROM monitor_rounds WHERE state IN ('waiting','active')"
+                " ORDER BY created_at").fetchall()]
+        for row in rounds:
+            self._monitor_round(row)
+        return len(rounds)
+
+    def _monitor_round(self, row):
+        round_no = row["round"]
+        sides = (("gateway", row["gateway"]), ("backend", row["backend"]))
+
+        # 1. read each side independently up to what is currently indexed.
+        #    A gap stops only the side it occurred on: that side's watermark
+        #    is frozen at its pre-gap contiguous prefix, while the other side
+        #    keeps advancing and can still complete already-known deadlines.
+        for side, source in sides:
+            if row["gap_source"] == source:
+                continue
+            try:
+                row = self._consume_side(row, side, source)
+            except Exception as exc:  # noqa: BLE001 - a gap, never a stall
+                print("monitor read error on %s: %r" % (source, exc),
+                      flush=True)
+                self._set_gap(row, side, source, "read failed: %r" % (exc,))
+                row = self._reload_round(round_no)
+            if row["state"] == "waiting" and \
+                    row["gw_marker_seq"] is not None and \
+                    row["be_marker_seq"] is not None:
+                with self.lock:
+                    self.db.execute(
+                        "UPDATE monitor_rounds SET state='active', updated_at=?"
+                        " WHERE \"round\"=? AND state='waiting'",
+                        (time.time(), round_no))
+                row = self._reload_round(round_no)
+
+        # 2. evidence: both contiguous watermark prefixes reached a deadline
+        if row["gw_watermark"] is not None and row["be_watermark"] is not None:
+            self._monitor_decide(row)
+
+    def _reload_round(self, round_no):
+        with self.lock:
+            return dict(self.db.execute(
+                "SELECT * FROM monitor_rounds WHERE \"round\"=?",
+                (round_no,)).fetchone())
+
+    def _side_cursor(self, row, side):
+        if side == "gateway":
+            return (row["gw_cursor_seq"], row["gw_cursor_idx"])
+        return (row["be_cursor_seq"], row["be_cursor_idx"])
+
+    def _save_side_cursor(self, row, side, seq, idx):
+        col, icol = (("gw_cursor_seq", "gw_cursor_idx") if side == "gateway"
+                     else ("be_cursor_seq", "be_cursor_idx"))
+        with self.lock:
+            self.db.execute(
+                "UPDATE monitor_rounds SET %s=?, %s=?, updated_at=?"
+                " WHERE \"round\"=?" % (col, icol),
+                (seq, idx, time.time(), row["round"]))
+        row[col], row[icol] = seq, idx
+
+    def _save_marker(self, row, side, gen_id, seq, idx):
+        if side == "gateway":
+            row["gw_marker_gen_id"] = gen_id
+            row["gw_marker_seq"] = seq
+            row["gw_marker_idx"] = idx
+        else:
+            row["be_marker_gen_id"] = gen_id
+            row["be_marker_seq"] = seq
+            row["be_marker_idx"] = idx
+        with self.lock:
+            self.db.execute(
+                "UPDATE monitor_rounds SET gw_marker_gen_id=?, gw_marker_seq=?,"
+                " gw_marker_idx=?, be_marker_gen_id=?, be_marker_seq=?,"
+                " be_marker_idx=?, updated_at=? WHERE \"round\"=?",
+                (row.get("gw_marker_gen_id"), row["gw_marker_seq"],
+                 row["gw_marker_idx"], row.get("be_marker_gen_id"),
+                 row["be_marker_seq"], row["be_marker_idx"],
+                 time.time(), row["round"]))
+
+    def _set_gap(self, row, side, source, reason, gen_id=None, seq=None,
+                 idx=None):
+        """Record the first unrecoverable coverage gap and freeze decisions
+        beyond it.  Alerts already produced stay deliverable."""
+        if row["gap_source"] is not None:
+            return
+        if gen_id is None and seq is not None:
+            with self.lock:
+                g = self.db.execute(
+                    "SELECT gen_id FROM generations WHERE source=? AND seq=?"
+                    " ORDER BY state IN ('open','closed') DESC LIMIT 1",
+                    (source, seq)).fetchone()
+            if g is not None:
+                gen_id = g["gen_id"]
+        with self.lock:
+            self.db.execute(
+                "UPDATE monitor_rounds SET state='gap', gap_source=?,"
+                " gap_gen_id=?, gap_seq=?, gap_idx=?, gap_reason=?, gap_at=?,"
+                " updated_at=? WHERE \"round\"=?",
+                (source, gen_id, seq, idx, reason, time.time(), time.time(),
+                 row["round"]))
+        print("monitor round %s gap on %s (%s side): %s"
+              % (row["round"], source, side, reason), flush=True)
+
+    def _consume_side(self, row, side, source):
+        """Consume newly indexed records for ONE side.
+
+        Returns the refreshed round row.  Raises only for unexpected errors;
+        file loss / unverifiable-generation gaps are recorded and returned."""
+        gw = side == "gateway"
+        if (gw and row["gw_marker_seq"] is None) or \
+                (not gw and row["be_marker_seq"] is None):
+            return self._consume_until_marker(row, side, source)
+        round_no = row["round"]
+        cseq, cidx = self._side_cursor(row, side)
+        progressed = False
+        while True:
+            gen, nxt = self._gen_at(source, cseq)
+            if gen is None:
+                if nxt is None:
+                    break        # await the next generation
+                cseq, cidx = nxt["seq"], 0
+                self._save_side_cursor(row, side, cseq, cidx)
+                progressed = True
+                continue
+            if gen["state"] in GONE_STATES:
+                if cidx < gen["record_count"]:
+                    cov = self._coverage_of(gen["gen_id"])
+                    # Consume the contiguous prefix that was cached before the
+                    # file went away; stop at the first hole, if any, and
+                    # report it as the unrecoverable gap.  A later cache write
+                    # (reclamation captures before unlinking) may fill more.
+                    while cidx < gen["record_count"] and \
+                            _coverage_usable(cov, cidx):
+                        rec = self._fetch_record(gen["gen_id"], cidx)
+                        self._consume_record(
+                            row, side, source, gen, cseq, cidx,
+                            raw=cov[cidx][0],
+                            complete=bool(rec["complete"]) if rec else True)
+                        cidx += 1
+                        self._save_side_cursor(row, side, cseq, cidx)
+                    if cidx < gen["record_count"]:
+                        self._set_gap(
+                            row, side, source,
+                            "unread records of %s generation are no longer "
+                            "available" % gen["state"],
+                            gen_id=gen["gen_id"], seq=cseq, idx=cidx)
+                        # stop this side only; its watermark stays at the
+                        # pre-gap contiguous prefix
+                        return self._reload_round(round_no)
+                    progressed = True
+                # only move on to the next generation once this one is fully
+                # consumed; a partially recovered generation keeps its cursor
+                if cidx >= gen["record_count"]:
+                    cseq, cidx = ((nxt["seq"], 0) if nxt is not None
+                                  else (cseq + 1, 0))
+                    self._save_side_cursor(row, side, cseq, cidx)
+                progressed = True
+                continue
+            if cidx >= gen["record_count"]:
+                if gen["state"] == "open":
+                    break
+                if nxt is None:
+                    break
+                if gen["state"] == "closed" and not gen["indexed_final"]:
+                    break
+                cseq, cidx = nxt["seq"], 0
+                self._save_side_cursor(row, side, cseq, cidx)
+                progressed = True
+                continue
+            advance = self._consume_one(row, side, source, gen, cseq, cidx)
+            if advance is None:       # gap recorded
+                return self._reload_round(round_no)
+            if advance == "retry":
+                break
+            cidx = advance
+            self._save_side_cursor(row, side, cseq, cidx)
+            progressed = True
+        if progressed:
+            row = self._reload_round(round_no)
+        return row
+
+    def _consume_until_marker(self, row, side, source):
+        """Read the side from its captured position until its own
+        ``round_start`` marker for this round appears."""
+        round_no = row["round"]
+        cseq, cidx = self._side_cursor(row, side)
+        while True:
+            gen, nxt = self._gen_at(source, cseq)
+            if gen is None:
+                if nxt is None:
+                    return row
+                cseq, cidx = nxt["seq"], 0
+                self._save_side_cursor(row, side, cseq, cidx)
+                continue
+            if gen["state"] in GONE_STATES:
+                if cidx < gen["record_count"]:
+                    cov = self._coverage_of(gen["gen_id"])
+                    missing = [i for i in range(cidx, gen["record_count"])
+                               if not _coverage_usable(cov, i)]
+                    if missing:
+                        self._set_gap(
+                            row, side, source,
+                            "round_start marker not found before generation "
+                            "was reclaimed", gen_id=gen["gen_id"],
+                            seq=cseq, idx=missing[0])
+                        return self._reload_round(round_no)
+                    while cidx < gen["record_count"]:
+                        rec = self._fetch_record(gen["gen_id"], cidx)
+                        if self._consume_record(
+                                row, side, source, gen, cseq, cidx,
+                                cov[cidx][0], marker_only=True,
+                                complete=bool(rec["complete"]) if rec else True):
+                            return self._reload_round(round_no)
+                        cidx += 1
+                        self._save_side_cursor(row, side, cseq, cidx)
+                cseq, cidx = (nxt["seq"], 0) if nxt is not None else (cseq + 1, 0)
+                self._save_side_cursor(row, side, cseq, cidx)
+                continue
+            if cidx >= gen["record_count"]:
+                if gen["state"] == "open":
+                    return row
+                if nxt is None:
+                    return row
+                if gen["state"] == "closed" and not gen["indexed_final"]:
+                    return row
+                cseq, cidx = nxt["seq"], 0
+                self._save_side_cursor(row, side, cseq, cidx)
+                continue
+            advance = self._consume_one(row, side, source, gen, cseq, cidx,
+                                        marker_only=True)
+            if advance is None:
+                return self._reload_round(round_no)
+            if advance == "marker":
+                return self._reload_round(round_no)
+            if advance == "retry":
+                return row
+            cidx = advance
+            self._save_side_cursor(row, side, cseq, cidx)
+
+    def _gen_at(self, source, seq):
+        """The generation with this seq for ``source`` plus the next one."""
+        with self.lock:
+            gen = self.db.execute(
+                "SELECT * FROM generations WHERE source=? AND seq=?"
+                " ORDER BY state IN ('open','closed') DESC, created_at LIMIT 1",
+                (source, seq)).fetchone()
+            nxt = self.db.execute(
+                "SELECT * FROM generations WHERE source=? AND seq>?"
+                " ORDER BY seq LIMIT 1", (source, seq)).fetchone()
+        return (dict(gen) if gen else None), (dict(nxt) if nxt else None)
+
+    def _consume_one(self, row, side, source, gen, cseq, cidx,
+                     marker_only=False):
+        """Consume record ``cidx`` of ``gen``.  Returns the next idx to read,
+        "retry" when the generation is momentarily unverifiable, "marker" when
+        the awaited start marker was found, or None after recording a gap."""
+        if not gen["verified"]:
+            self._ensure_verified(gen)
+            fresh = self._reload_gen(gen["gen_id"])
+            if fresh is None:
+                self._set_gap(row, side, source, "generation disappeared",
+                              gen_id=gen["gen_id"], seq=cseq, idx=cidx)
+                return None
+            if fresh["state"] in GONE_STATES:
+                return "retry"     # re-evaluated through the gone-state path
+            if not fresh["verified"]:
+                if fresh["state"] == "open" and \
+                        self._verify_failures.get(fresh["gen_id"]):
+                    return "retry"     # rotation window: retry later
+                self._set_gap(
+                    row, side, source,
+                    "generation could not be verified (%s)" % fresh["state"],
+                    gen_id=fresh["gen_id"], seq=cseq, idx=cidx)
+                return None
+            gen = fresh
+        rec = self._fetch_record(gen["gen_id"], cidx)
+        if rec is None:
+            if marker_only:
+                return "retry"
+            return self._gap_and_none(row, side, source, "record index missing",
+                                      gen["gen_id"], cseq, cidx)
+        raw = self._read_record_raw(gen, rec)
+        if raw is None:
+            # A concurrent reclamation may have removed the file between the
+            # lookup and the read.  Re-evaluate instead of declaring a gap
+            # immediately: the bytes are either captured by reclamation first
+            # or the generation is about to be marked gone.  After a bounded
+            # number of attempts the missing bytes are a real gap.
+            key = (gen["gen_id"], cidx)
+            self._read_retries[key] = self._read_retries.get(key, 0) + 1
+            fresh = self._reload_gen(gen["gen_id"])
+            gone = fresh is None or fresh["state"] in GONE_STATES
+            if not gone and self._read_retries[key] < 50:
+                return "retry"
+            self._read_retries.pop(key, None)
+            return self._gap_and_none(row, side, source,
+                                      "record bytes unavailable",
+                                      gen["gen_id"], cseq, cidx)
+        self._read_retries.pop((gen["gen_id"], cidx), None)
+        if self._consume_record(row, side, source, gen, cseq, cidx, raw,
+                                marker_only=marker_only,
+                                complete=bool(rec["complete"])):
+            return "marker"
+        return cidx + 1
+
+    def _consume_record(self, row, side, source, gen, cseq, cidx, raw,
+                        marker_only=False, complete=True):
+        """Apply one record's raw bytes.  Returns True when this was the
+        awaited start marker of a marker-only read.  A sealed generation's
+        final newline-less tail is never protocol data."""
+        if not complete:
+            return False
+        parsed = self._parse_log_line(raw)
+        if parsed is None:
+            return False
+        cls = self._monitor_classify(row, side, parsed)
+        if cls is not None and cls[0] == "marker":
+            if marker_only:
+                self._save_marker(row, side, gen["gen_id"], cseq, cidx)
+                self._save_side_cursor(row, side, cseq, cidx + 1)
+                return True
+            return False       # repeated marker after the first: noise
+        if marker_only:
+            # Before its own start marker a side contributes nothing usable.
+            return False
+        try:
+            self._monitor_apply(row, side, parsed, gen, cseq, cidx, None, cls)
+        except Exception as exc:  # malformed protocol fields: skip the line
+            print("monitor skipped malformed record in %s: %r" % (source, exc),
+                  flush=True)
+        return False
+
+    def _gap_and_none(self, row, side, source, reason, gen_id, seq, idx):
+        self._set_gap(row, side, source, reason, gen_id=gen_id, seq=seq, idx=idx)
+        return None
+
+    def _reload_gen(self, gen_id):
+        with self.lock:
+            g = self.db.execute(
+                "SELECT * FROM generations WHERE gen_id=?", (gen_id,)).fetchone()
+        return dict(g) if g else None
+
+    def _fetch_record(self, gen_id, idx):
+        with self.lock:
+            r = self.db.execute(
+                "SELECT * FROM records WHERE gen_id=? AND idx=?",
+                (gen_id, idx)).fetchone()
+        return dict(r) if r else None
+
+    def _read_record_raw(self, gen, rec):
+        """Read one record's raw bytes; falls back to the coverage cache for
+        files that were relaimed after the data was reliably received."""
+        try:
+            fh = open(gen["path"], "rb")
+        except OSError:
+            fh = None
+        if fh is not None:
+            try:
+                if os.fstat(fh.fileno()).st_ino == gen["inode"]:
+                    fh.seek(rec["start"])
+                    buf = fh.read(rec["end"] - rec["start"])
+                    if len(buf) == rec["end"] - rec["start"]:
+                        return buf
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+        cached = self._coverage_cache.get(gen["gen_id"], {}).get(rec["idx"])
+        if cached is not None and _coverage_usable({rec["idx"]: cached},
+                                                   rec["idx"]):
+            return cached[0]
+        with self.lock:
+            row = self.db.execute(
+                "SELECT data, lossy FROM monitor_coverage WHERE gen_id=?"
+                " AND idx=?", (gen["gen_id"], rec["idx"])).fetchone()
+        if row is not None and row["data"] is not None and not row["lossy"]:
+            return bytes(row["data"])
+        # an unreadable record row without bytes: the file went away but the
+        # bytes were never captured (only reachable for empty records)
+        if rec["end"] == rec["start"]:
+            return b""
+        return None
+
+    def _monitor_apply(self, row, side, parsed, gen, seq, idx, rec, cls=None):
+        """Apply one parsed protocol line (after the marker) to the round."""
+        if cls is None:
+            cls = self._monitor_classify(row, side, parsed)
+        if cls is None:
+            return
+        kind, data = cls
+        gw = side == "gateway"
+        round_no = row["round"]
+        if kind == "marker":
+            return
+        if kind == "watermark":
+            wm = data["watermark"]
+            key = "gw_watermark" if gw else "be_watermark"
+            cur = row[key]
+            if cur is None or wm > cur:
+                with self.lock:
+                    self.db.execute(
+                        "UPDATE monitor_rounds SET %s=?, updated_at=?"
+                        " WHERE \"round\"=?" % key, (wm, time.time(), round_no))
+                row[key] = wm
+            return
+        if kind == "end":
+            with self.lock:
+                self.db.execute(
+                    "INSERT INTO monitor_ends(\"round\", request_id, event_time,"
+                    " source, gen_id, seq, idx) VALUES (?,?,?,?,?,?,?)"
+                    " ON CONFLICT(\"round\", request_id) DO NOTHING",
+                    (round_no, data["request_id"], data["event_time"],
+                     row["backend"], gen["gen_id"], seq, idx))
+            return
+        if kind == "start":
+            if rec is not None:
+                start, end = rec["start"], rec["end"]
+            else:
+                with self.lock:
+                    r = self.db.execute(
+                        "SELECT start, \"end\" AS e FROM records WHERE gen_id=?"
+                        " AND idx=?", (gen["gen_id"], idx)).fetchone()
+                start, end = (r["start"], r["e"]) if r is not None else (0, 0)
+            with self.lock:
+                self.db.execute(
+                    "INSERT INTO monitor_starts(\"round\", request_id, event_time,"
+                    " source, gen_id, seq, idx, start_offset, end_offset, decided)"
+                    " VALUES (?,?,?,?,?,?,?,?,?, 0)"
+                    " ON CONFLICT(\"round\", request_id) DO NOTHING",
+                    (round_no, data["request_id"], data["event_time"],
+                     row["gateway"], gen["gen_id"], seq, idx,
+                     start, end))
+
+    def _monitor_decide(self, row):
+        """Emit alerts once both contiguous watermark prefixes have reached
+        each start's deadline.  Each request alerts at most once and a late
+        end never withdraws an alert."""
+        gw_wm = row["gw_watermark"]
+        be_wm = row["be_watermark"]
+        if gw_wm is None or be_wm is None:
+            return
+        horizon = min(gw_wm, be_wm)
+        with self.lock:
+            cands = [dict(r) for r in self.db.execute(
+                "SELECT * FROM monitor_starts WHERE \"round\"=? AND decided=0"
+                " AND event_time + ? <= ?"
+                " ORDER BY event_time, request_id LIMIT 200",
+                (row["round"], row["timeout_ms"], horizon)).fetchall()]
+        if not cands:
+            return
+        for st in cands:
+            deadline = st["event_time"] + row["timeout_ms"]
+            with self.lock:
+                end = self.db.execute(
+                    "SELECT event_time FROM monitor_ends WHERE \"round\"=? AND"
+                    " request_id=?", (row["round"], st["request_id"])).fetchone()
+            timely = end is not None and end[0] <= deadline
+            with self.lock:
+                self.db.execute("BEGIN IMMEDIATE")
+                try:
+                    done = self.db.execute(
+                        "UPDATE monitor_starts SET decided=1 WHERE \"round\"=?"
+                        " AND request_id=? AND decided=0",
+                        (row["round"], st["request_id"])).rowcount
+                    if done and not timely:
+                        alert_id = uuid.uuid5(
+                            uuid.UUID("6f1d7d4c-3f6a-5d1c-9a4e-6c3b7a2d1e40"),
+                            "%s\x00%s" % (row["round"], st["request_id"])).hex
+                        self.db.execute(
+                            "INSERT INTO monitor_alerts(alert_id, \"round\","
+                            " request_id, start_time, deadline, gateway_source,"
+                            " gateway_gen_id, gateway_seq, gateway_idx,"
+                            " gateway_start, gateway_end, created_at)"
+                            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
+                            " ON CONFLICT(\"round\", request_id) DO NOTHING",
+                            (alert_id, row["round"], st["request_id"],
+                             st["event_time"], deadline, row["gateway"],
+                             st["gen_id"], st["seq"], st["idx"],
+                             st["start_offset"], st["end_offset"], time.time()))
+                    self.db.execute("COMMIT")
+                except Exception:
+                    self.db.execute("ROLLBACK")
+                    raise
 
     def status(self):
         with self.lock:
@@ -1372,6 +2408,12 @@ class LogService:
             evidence_counts = {r["state"]: r["n"] for r in self.db.execute(
                 "SELECT state, COUNT(*) AS n FROM evidence_tickets GROUP BY state"
             ).fetchall()}
+            monitor_counts = {r["state"]: r["n"] for r in self.db.execute(
+                "SELECT state, COUNT(*) AS n FROM monitor_rounds GROUP BY state"
+            ).fetchall()}
+            unacked = self.db.execute(
+                "SELECT COUNT(*) AS n FROM monitor_alerts WHERE acked=0"
+            ).fetchone()["n"]
         by_source = {}
         for g in gens:
             src = by_source.setdefault(g["source"], {
@@ -1396,6 +2438,10 @@ class LogService:
                 "quota_bytes": self.get_evidence_quota(),
                 "used_bytes": used_evidence,
                 "ticket_counts": evidence_counts,
+            },
+            "monitor": {
+                "round_counts": monitor_counts,
+                "unacked_alerts": unacked,
             }}
 
 
@@ -1427,6 +2473,17 @@ class EvidenceSubmitReq(BaseModel):
 
 class EvidenceQuotaReq(BaseModel):
     max_bytes: int | None
+
+
+class MonitorStartReq(BaseModel):
+    round: str
+    gateway: str
+    backend: str
+    timeout_ms: int
+
+
+class MonitorAckReq(BaseModel):
+    alert_ids: list[str]
 
 
 def create_app(svc: LogService) -> FastAPI:
@@ -1623,6 +2680,26 @@ def create_app(svc: LogService) -> FastAPI:
         svc.set_evidence_quota(req.max_bytes)
         return {"ok": True, "max_bytes": svc.get_evidence_quota(),
                 "used_bytes": svc.evidence_used_bytes()}
+
+    # ------------------------------------------------------------ monitoring
+
+    @app.post("/monitors", status_code=201)
+    def start_monitor(req: MonitorStartReq):
+        info, created = svc.start_monitor_round(
+            req.round, req.gateway, req.backend, req.timeout_ms)
+        return JSONResponse(status_code=201 if created else 200, content=info)
+
+    @app.get("/monitors/{round_no}")
+    def monitor_status(round_no: str):
+        return svc.get_monitor_round(round_no)
+
+    @app.get("/monitor/alerts")
+    def claim_alerts(round_no: str | None = None, limit: int = 100):
+        return {"alerts": svc.claim_monitor_alerts(round_no, limit)}
+
+    @app.post("/monitor/alerts/ack")
+    def ack_alerts(req: MonitorAckReq):
+        return {"alerts": svc.ack_monitor_alerts(req.alert_ids)}
 
     return app
 
