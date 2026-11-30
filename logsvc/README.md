@@ -46,13 +46,73 @@
 | `POST /subscribers/{id}/ack` | `{"cursor": "..."}` 确认进度（单调前进，幂等） |
 | `POST /subscribers/{id}/invalidate` | 显式失效慢订阅者 |
 | `GET /subscribers/{id}` | 订阅者状态 |
-| `GET /status` | 代次（状态/大小/在读响应数）、订阅者、保留用量 |
+| `GET /status` | 代次（状态/大小/在读响应数）、订阅者、保留用量、证据用量 |
 | `PUT /admin/retention` | `{"max_bytes": N\|null}` 设定最大保留总字节数 |
 | `POST /admin/reclaim` | 立即执行一轮回收（扫描循环也会持续执行） |
+| `POST /evidence` | 提交工单取证（见下） |
+| `GET /evidence/{ticket}` | 工单状态与逐段清单 |
+| `GET /evidence/{ticket}/download` | 下载已封存工单的 tar 包（清单 + 原始字节） |
+| `DELETE /evidence/{ticket}` | 删除终态工单，释放证据配额（工单号永久作废） |
+| `PUT /admin/evidence-quota` | `{"max_bytes": N\|null}` 设定证据字节配额 |
 
 失效或进度丢失时返回 `410`，body 为
 `{"detail":{"error":"progress_lost","earliest_available":{"seq":N,"gen_id":"..."}}}`，
 绝不悄悄从新一代继续。
+
+## 工单取证（evidence tickets）
+
+调查人员为事故取证，提交工单号与一组按 **来源、代次（`gen_id`）、字节区间**
+指定的证据：
+
+```json
+POST /evidence
+{"ticket_no": "INC-42",
+ "ranges": [{"source": "main", "gen_id": "…", "start": 0, "end": 18}]}
+```
+
+选段规则（任一不满足即**整单拒绝**，不留下任何部分工单）：
+
+- 目标代次必须属于已知来源、**已关闭**、已通过写进程关闭证明（大小 + 全文
+  SHA-256）核验，且已完整建立记录索引。
+- 区间为左闭右开 `[start, end)`，且必须**恰好由完整的已索引记录组成**：
+  起点与终点都落在记录边界上，覆盖的每条记录都完整包含。已确认封口的
+  **无换行尾记录**也是一条合法记录。
+- 同代次内重复、相交或相邻的区间合并为一段（只按合并后的字节数计费）。
+- 目标代次已经进入回收（`deleting`/`deleted`/`lost`）→ `409`，整单失败。
+
+接受后接口**立即返回**；后台线程把所选区间连同 `manifest.json`（每段的来源、
+代次、seq、区间、SHA-256）封成不可变 tar 包。封存期间：
+
+- 客户端按 `GET /evidence/{ticket_no}` 轮询状态（`pending`→`sealing`→`sealed`
+  或 `failed`）；
+- 所选代次被 `evidence_holds` **钉住**，回收不会删除它们；其它代次的日常
+  回收与订阅确认照常进行；
+- 服务重启后 `sealing` 归零为 `pending` 重新封存（半成品临时文件丢弃），
+  已接受请求所选字节仍可继续使用；
+- 若源文件在封存完成前丢失、被替换或关闭证明核验失败，工单转为 `failed`
+  并释放其保留（之后即可回收），下载返回 `409`。
+
+工单号在服务内唯一：
+
+- 同号重发且**合并后选段等价** → 返回原工单（`200`），不重复计费；
+- 同号但选段不同 → `409`；
+- 已删除工单号永久作废，不能再用于封存。
+
+只有 `sealed` 工单可下载；待封存、失败、已删除工单均不可下载。tar 包中
+`manifest.json` 为逐段清单，`ranges/NNN-<gen>-<start>-<end>.bin` 为原始字节，
+可按来源、代次、区间与 SHA-256 逐段核对。封存完成后原日志文件照常回收，
+而工单下载的内容（清单与字节）在重启或原文件回收后保持一致——包已独立
+于源文件。
+
+证据配额（`PUT /admin/evidence-quota` 或 `--evidence-max-bytes`）按**每张工单
+合并后的原始字节数**计费，`pending`/`sealing`/`sealed` 均计入，不同工单
+分别计费；校验或配额拒绝不会留下部分工单，也不阻止任何源文件回收。
+相同工单的重试不重复计入，并发申请在同一个 `BEGIN IMMEDIATE` 事务里
+校验+预占，不会超额。封存与下载均以有界内存流式处理（`--evidence-chunk-bytes`
+控制分块），证据体量可大于可用内存。
+
+`DELETE /evidence/{ticket_no}` 仅对终态（`sealed`/`failed`）工单有效，用于
+释放配额；删除会真正移除封存包，工单号保留为墓碑。
 
 ## 保留回收与失效
 
@@ -76,8 +136,19 @@ python writer.py --dir /var/log/myapp --name app.log
 
 # 主服务（--source 可重复；可选 :LOGNAME 钉扎固定文件名）
 python service.py --source main=/var/log/myapp:app.log \
-                  --db /var/lib/logsvc/svc.sqlite --port 8000
+                  --db /var/lib/logsvc/svc.sqlite --port 8000 \
+                  --evidence-dir /var/lib/logsvc/evidence \
+                  --evidence-max-bytes 1073741824
 ```
+
+证据相关参数：
+
+- `--evidence-dir DIR` — 封存包目录（默认 `<db 所在目录>/evidence`）。
+- `--evidence-max-bytes N` — 证据字节配额（默认不限），也可运行时用
+  `PUT /admin/evidence-quota` 调整。
+- `--evidence-chunk-bytes N` — 封存/校验流式分块大小（默认 1 MiB）。
+- `--seal-ready-timeout S` — 重启后等待关闭证明重新核验的最长秒数
+  （默认 30）。
 
 ## 测试
 
@@ -89,6 +160,13 @@ python -m pytest tests/ -q
 连续多代轮转、慢消费者失效、响应途中断开重连、两个进程重启、容量回收
 实际删除文件（且不删未关闭文件）、同名文件替换拒绝交付、多字节字符
 跨多次写入拼合、tail/earliest 订阅语义。
+
+`tests/test_evidence.py` 覆盖工单取证：选段为完整已索引记录（含封口无换行
+尾记录）、重复/相交/相邻区间合并、整单拒绝与无残留、待封存/已封存分别
+计费与配额、并发不超额、同号等价重发幂等与改选段冲突、删除释放配额且
+工单号作废、待封存代次被回收钉住、重启续封（不重复计费）、源文件丢失
+转 failed 并释放保留、下载字节与清单跨重启/回收一致、大证据小分块有界
+内存封存与下载、以及订阅/确认行为不受影响。
 
 ## 明确不处理的情形
 

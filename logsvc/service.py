@@ -27,10 +27,12 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import io
 import json
 import os
 import secrets
 import sqlite3
+import tarfile
 import threading
 import time
 import uuid
@@ -38,7 +40,7 @@ from contextlib import asynccontextmanager
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 import registry
@@ -73,6 +75,8 @@ CREATE TABLE IF NOT EXISTS records (
     complete INTEGER NOT NULL,     -- 1: newline-terminated, 0: rotation tail
     PRIMARY KEY (gen_id, idx)
 );
+CREATE INDEX IF NOT EXISTS idx_records_gen_start ON records(gen_id, start);
+CREATE INDEX IF NOT EXISTS idx_records_gen_end ON records(gen_id, "end");
 CREATE TABLE IF NOT EXISTS subscribers (
     sub_id        TEXT PRIMARY KEY,
     source        TEXT NOT NULL,
@@ -82,10 +86,181 @@ CREATE TABLE IF NOT EXISTS subscribers (
     ack_seq       INTEGER NOT NULL,  -- acknowledged position: next record
     ack_idx       INTEGER NOT NULL   --   to deliver is (ack_seq, ack_idx)
 );
+
+-- ------------------------------------------------------------------ evidence
+-- An investigation ticket names (source, generation, byte range) selections
+-- of raw log bytes.  Accepted tickets are sealed in the background into an
+-- immutable tar bundle (manifest + raw range bytes).  Rows are never removed:
+-- 'deleted' and 'failed' tickets stay as tombstones so a ticket number can
+-- never be silently reused.
+CREATE TABLE IF NOT EXISTS evidence_tickets (
+    ticket_no        TEXT PRIMARY KEY,
+    request_key      TEXT NOT NULL,   -- canonical hash of merged selections
+    state            TEXT NOT NULL,   -- pending|sealing|sealed|failed|deleted
+    charge_bytes     INTEGER NOT NULL,
+    created_at       REAL NOT NULL,
+    updated_at       REAL NOT NULL,
+    sealed_at        REAL,
+    failed_at        REAL,
+    deleted_at       REAL,
+    failure          TEXT,
+    manifest_sha256  TEXT,
+    bundle_path      TEXT,
+    bundle_bytes     INTEGER
+);
+CREATE TABLE IF NOT EXISTS evidence_ranges (
+    ticket_no  TEXT NOT NULL,
+    ordinal    INTEGER NOT NULL,
+    source     TEXT NOT NULL,
+    gen_id     TEXT NOT NULL,
+    seq        INTEGER NOT NULL,
+    start      INTEGER NOT NULL,
+    "end"      INTEGER NOT NULL,
+    bytes      INTEGER NOT NULL,
+    sha256     TEXT,
+    PRIMARY KEY (ticket_no, ordinal)
+);
+-- A pending/sealing ticket pins its source generations: reclamation must not
+-- delete them.  'unrelated' generations remain reclaimable.
+CREATE TABLE IF NOT EXISTS evidence_holds (
+    gen_id    TEXT NOT NULL,
+    ticket_no TEXT NOT NULL,
+    PRIMARY KEY (gen_id, ticket_no)
+);
+CREATE INDEX IF NOT EXISTS idx_evidence_holds_ticket
+    ON evidence_holds(ticket_no);
 """
 
 OPEN_STATES = ("open", "closed")          # generations that may be served
 GONE_STATES = ("deleting", "deleted", "lost")
+
+# Evidence tickets: pending and sealing both count against the quota; failed
+# and deleted release their bytes; only sealed tickets can be downloaded.
+EVIDENCE_BILLED_STATES = ("pending", "sealing", "sealed")
+EVIDENCE_HOLDING_STATES = ("pending", "sealing")   # pin source generations
+EVIDENCE_TERMINAL_STATES = ("sealed", "failed", "deleted")
+
+
+def _canon_ranges(ranges):
+    """Validate the selection description structurally (no DB access) and
+    return a stable canonical form: sorted by (source, gen_id, start)."""
+    out = []
+    for item in ranges:
+        try:
+            source = item["source"]
+            gen_id = item["gen_id"]
+            start = int(item["start"])
+            end = int(item["end"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("each range needs source, gen_id, start, end")
+        if not isinstance(source, str) or not source:
+            raise ValueError("source must be a non-empty string")
+        if not isinstance(gen_id, str) or not gen_id:
+            raise ValueError("gen_id must be a non-empty string")
+        if start < 0 or end <= start:
+            raise ValueError("range must satisfy 0 <= start < end")
+        out.append({"source": source, "gen_id": gen_id,
+                    "start": start, "end": end})
+    return out
+
+
+def _merge_ranges(items, seq_of):
+    """Merge touching/overlapping ranges per generation.  ``seq_of`` maps a
+    gen_id to its sequence number; ranges are grouped by (source, seq, gen_id)
+    and merged per generation (disjoint generations never merge)."""
+    by_gen = {}
+    for it in items:
+        key = (it["source"], it["gen_id"])
+        by_gen.setdefault(key, []).append(it)
+    merged = []
+    for (source, gen_id), group in by_gen.items():
+        group.sort(key=lambda r: (r["start"], r["end"]))
+        cur = None
+        for r in group:
+            if cur is not None and r["start"] <= cur["end"]:
+                if r["end"] > cur["end"]:
+                    cur["end"] = r["end"]
+            else:
+                if cur is not None:
+                    merged.append(cur)
+                cur = {"source": source, "gen_id": gen_id,
+                       "start": r["start"], "end": r["end"]}
+        if cur is not None:
+            merged.append(cur)
+    merged.sort(key=lambda r: (r["source"], seq_of(r["gen_id"]),
+                               r["gen_id"], r["start"]))
+    return merged
+
+
+def _request_key(merged):
+    """Stable identity of a (merged) selection, independent of input order,
+    duplicate ranges or generation sequence resolution."""
+    canon = sorted(((m["source"], m["gen_id"], m["start"], m["end"])
+                    for m in merged))
+    payload = json.dumps(canon, separators=(",", ":")).encode()
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _bundle_name(ticket_no):
+    safe = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in ticket_no)
+    digest = hashlib.sha256(ticket_no.encode()).hexdigest()[:16]
+    return "evidence-%s-%s.tar" % (safe[:64], digest)
+
+
+class _RangeReader:
+    """Bounded-memory file-like view of one byte range of an open file, used
+    as a tarfile member's data source.  Hashes the bytes as they are read."""
+
+    def __init__(self, fh, start, end):
+        self.fh = fh
+        self.pos = start
+        self.end = end
+        self.hasher = hashlib.sha256()
+
+    def read(self, n=-1):
+        remaining = self.end - self.pos
+        if remaining <= 0:
+            return b""
+        if n is None or n < 0 or n > remaining:
+            n = remaining
+        self.fh.seek(self.pos)
+        data = self.fh.read(n)
+        if not data:
+            raise IOError("unexpected EOF while copying range")
+        self.pos += len(data)
+        self.hasher.update(data)
+        return data
+
+    def hexdigest(self):
+        return self.hasher.hexdigest()
+
+
+def _manifest_bytes(manifest):
+    return json.dumps(manifest, sort_keys=True, indent=1).encode()
+
+
+def _verify_handle_proof(fh, g, chunk):
+    """Re-read a closed generation's whole file through ``fh`` and compare
+    its SHA-256 against the writer's close proof.  Bounded memory."""
+    if g.get("hash") is None:
+        return False
+    try:
+        st = os.fstat(fh.fileno())
+    except OSError:
+        return False
+    if st.st_ino != g["inode"] or (g["size"] is not None
+                                   and st.st_size != g["size"]):
+        return False
+    fh.seek(0)
+    h = hashlib.sha256()
+    while True:
+        block = fh.read(chunk)
+        if not block:
+            break
+        h.update(block)
+    return h.hexdigest() == g["hash"]
+
+
 
 
 def sha256_file(path):
@@ -97,7 +272,10 @@ def sha256_file(path):
 
 
 class LogService:
-    def __init__(self, sources, db_path, scan_interval=0.2, log_names=None):
+    def __init__(self, sources, db_path, scan_interval=0.2, log_names=None,
+                 evidence_dir=None, evidence_max_bytes=None,
+                 evidence_chunk=1 << 20, seal_ready_timeout=30.0,
+                 seal_retry_interval=0.2):
         # sources: {name: directory}; log_names: optional {name: fixed file
         # name} pinning each source to a single monitored file name.
         self.sources = {n: os.path.abspath(d) for n, d in sources.items()}
@@ -114,7 +292,22 @@ class LogService:
         self.readers_lock = threading.Lock()
         self.verified_cache = set()            # gen_ids verified this run
         self._verify_failures = {}             # gen_id -> (count, path, inode)
+        # evidence sealing: bundles live next to the service database unless
+        # an explicit directory is given.
+        self.evidence_dir = os.path.abspath(
+            evidence_dir or os.path.join(os.path.dirname(os.path.abspath(db_path)),
+                                         "evidence"))
+        os.makedirs(self.evidence_dir, exist_ok=True)
+        self.evidence_chunk = max(1 << 12, int(evidence_chunk))
+        self.seal_ready_timeout = seal_ready_timeout
+        self.seal_retry_interval = seal_retry_interval
+        if evidence_max_bytes is not None:
+            self.set_evidence_quota(evidence_max_bytes)
+        self._seal_wakeup = threading.Event()
+        self._seal_stop = threading.Event()
+        self._seal_thread = None
         self._startup()
+        self._start_sealer()
 
     # ------------------------------------------------------------------ util
 
@@ -132,6 +325,35 @@ class LogService:
             # A crash between marking and unlinking: finish the approved
             # deletion (the decision was already committed).
             self._delete_file_and_mark(dict(r))
+        # A ticket that was mid-seal when the service died is retried from
+        # scratch: the bundle is only published by an atomic final rename, so
+        # any partial file under a temporary name is discarded and the hold
+        # rows remain in place until sealing succeeds or fails.
+        with self.lock:
+            self.db.execute(
+                "UPDATE evidence_tickets SET state='pending'"
+                " WHERE state='sealing'")
+            keep = {os.path.basename(r["bundle_path"])
+                    for r in self.db.execute(
+                        "SELECT bundle_path FROM evidence_tickets"
+                        " WHERE state='sealed' AND bundle_path IS NOT NULL")}
+        for name in os.listdir(self.evidence_dir):
+            # Drop half-written bundles and bundles whose publication never
+            # committed (the ticket is retried from scratch).
+            if name.endswith(".tmp") or (
+                    name.endswith(".tar") and name not in keep):
+                try:
+                    os.unlink(os.path.join(self.evidence_dir, name))
+                except OSError:
+                    pass
+
+    def close(self):
+        """Stop the background sealer (used by tests / embeddings)."""
+        self._seal_stop.set()
+        self._seal_wakeup.set()
+        t = self._seal_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=10)
 
     @property
     def secret(self):
@@ -594,8 +816,11 @@ class LogService:
                         " ORDER BY seq").fetchall()
                     subs = self.db.execute(
                         "SELECT * FROM subscribers WHERE valid=1").fetchall()
+                    held = self._held_gen_ids()
                     victim = None
                     for g in gens:
+                        if g["gen_id"] in held:
+                            continue  # pinned by a pending/sealing evidence ticket
                         if self.reader_count(g["gen_id"]) > 0:
                             continue  # an HTTP response is reading it
                         # only subscribers OF THE SAME SOURCE pin a generation
@@ -635,6 +860,501 @@ class LogService:
                 "UPDATE generations SET state='deleted' WHERE gen_id=?",
                 (g["gen_id"],))
 
+    # --------------------------------------------------------------- evidence
+
+    def set_evidence_quota(self, max_bytes):
+        with self.lock:
+            if max_bytes is None:
+                self._set_meta("evidence_max_bytes", "")
+            else:
+                self._set_meta("evidence_max_bytes", str(int(max_bytes)))
+
+    def get_evidence_quota(self):
+        v = self._meta("evidence_max_bytes")
+        return int(v) if v else None
+
+    def evidence_used_bytes(self):
+        with self.lock:
+            return self.db.execute(
+                "SELECT COALESCE(SUM(charge_bytes),0) AS t FROM evidence_tickets"
+                " WHERE state IN (%s)" %
+                ",".join("?" * len(EVIDENCE_BILLED_STATES)),
+                EVIDENCE_BILLED_STATES).fetchone()["t"]
+
+    def _held_gen_ids(self, conn=None):
+        c = conn or self.db
+        return {r["gen_id"] for r in
+                c.execute("SELECT DISTINCT gen_id FROM evidence_holds").fetchall()}
+
+    def _ticket(self, ticket_no):
+        return self.db.execute(
+            "SELECT * FROM evidence_tickets WHERE ticket_no=?",
+            (ticket_no,)).fetchone()
+
+    def submit_evidence(self, ticket_no, ranges):
+        """Validate and durably accept an evidence request.  Returns
+        ``(ticket_dict, created)``.
+
+        Every range must target a CLOSED, close-proof-verified generation of a
+        known source, lie within its indexed bytes, and consist of whole
+        indexed records (the final newline-less record of a sealed generation
+        is a valid record).  Any invalid range rejects the whole request and
+        leaves no state behind.  Ranges of one generation are merged, so
+        duplicate / overlapping / adjacent selections become a single range
+        and are billed once.  A concurrent reclamation that has already
+        marked a selected generation deletable turns the whole request into a
+        conflict.
+
+        Concurrency: one BEGIN IMMEDIATE transaction both validates and
+        reserves, so two racing submissions cannot jointly exceed the quota.
+        Retrying the same ticket number with an equivalent (merged) selection
+        returns the existing ticket and is never billed twice; a different
+        selection for the same number is a conflict."""
+        if not isinstance(ticket_no, str) or not ticket_no.strip():
+            raise HTTPException(400, "ticket_no must be a non-empty string")
+        if len(ticket_no) > 200:
+            raise HTTPException(400, "ticket_no too long")
+        try:
+            canon = _canon_ranges(ranges)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        if not canon:
+            raise HTTPException(400, "at least one range is required")
+
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._ticket(ticket_no)
+                if existing is not None:
+                    if existing["state"] == "deleted":
+                        raise HTTPException(
+                            409, "ticket_no was deleted and cannot be reused")
+                    # Resolve sequences for the merge/key computation.
+                    seq_of_all = self._seq_lookup(canon)
+                    merged = _merge_ranges(canon, lambda gid: seq_of_all[gid])
+                    if _request_key(merged) != existing["request_key"]:
+                        raise HTTPException(
+                            409, "ticket_no already exists with a different "
+                                 "selection")
+                    self.db.execute("COMMIT")
+                    return self._ticket_dict(existing), False
+
+                # Resolve selected generations and verify close proofs.
+                gens = {}
+                for it in canon:
+                    if it["source"] not in self.sources:
+                        raise HTTPException(404, "unknown source: %s" % it["source"])
+                    g = self.db.execute(
+                        "SELECT * FROM generations WHERE gen_id=? AND source=?",
+                        (it["gen_id"], it["source"])).fetchone()
+                    if g is None:
+                        raise HTTPException(
+                            404, "unknown generation %s in source %s"
+                            % (it["gen_id"], it["source"]))
+                    if g["state"] in GONE_STATES:
+                        raise HTTPException(
+                            409, "generation %s is no longer available (%s)"
+                            % (it["gen_id"], g["state"]))
+                    if g["state"] != "closed":
+                        raise HTTPException(
+                            409, "generation %s is not closed" % it["gen_id"])
+                    if not g["verified"]:
+                        raise HTTPException(
+                            409, "generation %s has not been verified yet"
+                            % it["gen_id"])
+                    if not g["indexed_final"]:
+                        raise HTTPException(
+                            409, "generation %s is not fully indexed yet"
+                            % it["gen_id"])
+                    gens[it["gen_id"]] = g
+
+                seq_of = {gid: g["seq"] for gid, g in gens.items()}
+                merged = _merge_ranges(canon, lambda gid: seq_of[gid])
+
+                # Every merged range must be covered exactly by indexed
+                # records of the (closed) generation, within indexed bytes.
+                for m in merged:
+                    self._validate_range_records(gens[m["gen_id"]], m)
+
+                total = sum(m["end"] - m["start"] for m in merged)
+                quota = self.get_evidence_quota()
+                used = self.db.execute(
+                    "SELECT COALESCE(SUM(charge_bytes),0) AS t"
+                    " FROM evidence_tickets WHERE state IN (%s)" %
+                    ",".join("?" * len(EVIDENCE_BILLED_STATES)),
+                    EVIDENCE_BILLED_STATES).fetchone()["t"]
+                if quota is not None and used + total > quota:
+                    raise HTTPException(
+                        409, "evidence quota exceeded (used=%d, requested=%d,"
+                             " quota=%d)" % (used, total, quota))
+
+                now = time.time()
+                self.db.execute(
+                    "INSERT INTO evidence_tickets(ticket_no, request_key, state,"
+                    " charge_bytes, created_at, updated_at)"
+                    " VALUES (?,?, 'pending', ?, ?, ?)",
+                    (ticket_no, _request_key(merged), total, now, now))
+                for i, m in enumerate(merged):
+                    self.db.execute(
+                        "INSERT INTO evidence_ranges(ticket_no, ordinal, source,"
+                        " gen_id, seq, start, \"end\", bytes)"
+                        " VALUES (?,?,?,?,?,?,?,?)",
+                        (ticket_no, i, m["source"], m["gen_id"], seq_of[m["gen_id"]],
+                         m["start"], m["end"], m["end"] - m["start"]))
+                for gid in {m["gen_id"] for m in merged}:
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO evidence_holds(gen_id, ticket_no)"
+                        " VALUES (?,?)", (gid, ticket_no))
+                self.db.execute("COMMIT")
+                t = self._ticket(ticket_no)
+            except HTTPException:
+                self.db.execute("ROLLBACK")
+                raise
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+        self._seal_wakeup.set()
+        return self._ticket_dict(t), True
+
+    def _seq_lookup(self, items):
+        ids = {it["gen_id"] for it in items}
+        out = {}
+        with self.lock:
+            for gid in ids:
+                row = self.db.execute(
+                    "SELECT seq FROM generations WHERE gen_id=?",
+                    (gid,)).fetchone()
+                out[gid] = row["seq"] if row else 0
+        return out
+
+    def _validate_range_records(self, g, m):
+        """Ensure [start,end) is exactly a run of whole indexed records of
+        ``g``.  Records of a closed generation tile ``[0, indexed_bytes)``
+        contiguously, so it suffices to check both boundaries: the byte at
+        ``start`` begins a record and the byte at ``end`` ends one.  Constant
+        metadata work regardless of the range size."""
+        if m["start"] < 0 or m["end"] > g["indexed_bytes"]:
+            raise HTTPException(
+                400, "range [%d,%d) exceeds indexed bytes %d of generation %s"
+                % (m["start"], m["end"], g["indexed_bytes"], g["gen_id"]))
+        starts_ok = self.db.execute(
+            "SELECT 1 FROM records WHERE gen_id=? AND start=? LIMIT 1",
+            (g["gen_id"], m["start"])).fetchone()
+        if starts_ok is None:
+            raise HTTPException(
+                400, "range start %d is not a record boundary in generation %s"
+                % (m["start"], g["gen_id"]))
+        ends_ok = self.db.execute(
+            "SELECT 1 FROM records WHERE gen_id=? AND \"end\"=? LIMIT 1",
+            (g["gen_id"], m["end"])).fetchone()
+        if ends_ok is None:
+            raise HTTPException(
+                400, "range end %d is not a record boundary in generation %s"
+                % (m["end"], g["gen_id"]))
+
+    def _ticket_dict(self, row):
+        with self.lock:
+            row = dict(row)
+            ranges = [dict(r) for r in self.db.execute(
+                "SELECT ordinal, source, gen_id, seq, start, \"end\", bytes, sha256"
+                " FROM evidence_ranges WHERE ticket_no=? ORDER BY ordinal",
+                (row["ticket_no"],)).fetchall()]
+        out = {
+            "ticket_no": row["ticket_no"],
+            "state": row["state"],
+            "charge_bytes": row["charge_bytes"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "sealed_at": row["sealed_at"],
+            "failed_at": row["failed_at"],
+            "deleted_at": row["deleted_at"],
+            "failure": row["failure"],
+            "manifest_sha256": row["manifest_sha256"],
+            "bundle_bytes": row["bundle_bytes"],
+            "ranges": ranges,
+        }
+        return out
+
+    def get_evidence(self, ticket_no, include_bundle_path=False):
+        with self.lock:
+            row = self._ticket(ticket_no)
+            if row is None:
+                raise HTTPException(404, "unknown ticket")
+            out = self._ticket_dict(row)
+            if include_bundle_path:
+                out["bundle_path"] = row["bundle_path"]
+        return out
+
+    def delete_evidence(self, ticket_no):
+        """Delete a terminal ticket to release its evidence quota.  The ticket
+        number remains tombstoned and may never be reused."""
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._ticket(ticket_no)
+                if row is None:
+                    raise HTTPException(404, "unknown ticket")
+                if row["state"] not in EVIDENCE_TERMINAL_STATES:
+                    raise HTTPException(
+                        409, "only sealed or failed tickets can be deleted"
+                        " (state=%s)" % row["state"])
+                if row["state"] == "deleted":
+                    self.db.execute("COMMIT")
+                    return self._ticket_dict(row)
+                bundle = row["bundle_path"]
+                self.db.execute(
+                    "UPDATE evidence_tickets SET state='deleted', deleted_at=?,"
+                    " updated_at=?, bundle_path=NULL WHERE ticket_no=?",
+                    (time.time(), time.time(), ticket_no))
+                # holds no longer pin anything once the ticket is deleted
+                self.db.execute(
+                    "DELETE FROM evidence_holds WHERE ticket_no=?", (ticket_no,))
+                self.db.execute("COMMIT")
+            except HTTPException:
+                self.db.execute("ROLLBACK")
+                raise
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+        if bundle:
+            try:
+                os.unlink(bundle)
+            except FileNotFoundError:
+                pass
+        return self.get_evidence(ticket_no)
+
+    # -- background sealing -------------------------------------------------
+
+    def _start_sealer(self):
+        self._seal_stop.clear()
+        self._seal_thread = threading.Thread(
+            target=self._seal_loop, name="evidence-sealer", daemon=True)
+        self._seal_thread.start()
+        # Anything already pending must be resumed (also after a restart).
+        self._seal_wakeup.set()
+
+    def _seal_loop(self):
+        while not self._seal_stop.is_set():
+            self._seal_wakeup.wait(timeout=self.seal_retry_interval)
+            self._seal_wakeup.clear()
+            if self._seal_stop.is_set():
+                break
+            try:
+                while not self._seal_stop.is_set():
+                    if not self._seal_pending_one():
+                        break
+            except Exception as exc:
+                print("evidence sealer error: %r" % (exc,), flush=True)
+
+    def _seal_pending_one(self):
+        """Seal at most one pending ticket; returns True if one was handled."""
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                row = self.db.execute(
+                    "SELECT * FROM evidence_tickets WHERE state='pending'"
+                    " ORDER BY created_at LIMIT 1").fetchone()
+                if row is None:
+                    self.db.execute("COMMIT")
+                    return False
+                self.db.execute(
+                    "UPDATE evidence_tickets SET state='sealing', updated_at=?"
+                    " WHERE ticket_no=?", (time.time(), row["ticket_no"]))
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+        try:
+            self._seal_ticket(row["ticket_no"])
+        except Exception as exc:  # noqa: BLE001 - any failure fails the ticket
+            self._fail_ticket(row["ticket_no"], repr(exc))
+        return True
+
+    def _fail_ticket(self, ticket_no, reason):
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._ticket(ticket_no)
+                if row is None or row["state"] in ("sealed", "deleted"):
+                    self.db.execute("COMMIT")
+                    return
+                self.db.execute(
+                    "UPDATE evidence_tickets SET state='failed', failure=?,"
+                    " failed_at=?, updated_at=? WHERE ticket_no=?",
+                    (reason, time.time(), time.time(), ticket_no))
+                # release the pins so the source files can be reclaimed
+                self.db.execute(
+                    "DELETE FROM evidence_holds WHERE ticket_no=?", (ticket_no,))
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+        print("evidence ticket %s failed: %s" % (ticket_no, reason), flush=True)
+
+    def _seal_ticket(self, ticket_no):
+        """Build the immutable bundle for a 'sealing' ticket.  On success the
+        ticket becomes 'sealed' and holds are released; on any failure the
+        caller marks it failed and releases holds."""
+        with self.lock:
+            ranges = [dict(r) for r in self.db.execute(
+                "SELECT * FROM evidence_ranges WHERE ticket_no=?"
+                " ORDER BY ordinal", (ticket_no,)).fetchall()]
+            gens = {}
+            for r in ranges:
+                if r["gen_id"] not in gens:
+                    row = self.db.execute(
+                        "SELECT * FROM generations WHERE gen_id=?",
+                        (r["gen_id"],)).fetchone()
+                    gens[r["gen_id"]] = dict(row) if row else None
+        # state checks: every selected generation must still be closed and
+        # not have entered reclamation.
+        for r in ranges:
+            g = gens.get(r["gen_id"])
+            if g is None:
+                raise RuntimeError("generation %s disappeared" % r["gen_id"])
+            if g["state"] in GONE_STATES:
+                raise RuntimeError(
+                    "generation %s entered reclamation (%s)"
+                    % (r["gen_id"], g["state"]))
+            if g["state"] != "closed":
+                raise RuntimeError(
+                    "generation %s is no longer closed (%s)"
+                    % (r["gen_id"], g["state"]))
+
+        # Wait (bounded) for the close proof to be (re)verified after a
+        # restart: _ensure_verified is what re-checks inode/size/hash.  If the
+        # scanner has meanwhile declared the file lost, fail immediately.
+        deadline = time.monotonic() + self.seal_ready_timeout
+        while True:
+            ok = True
+            for gid, g in gens.items():
+                if not self._ensure_verified(g):
+                    ok = False
+                    with self.lock:
+                        fresh = self.db.execute(
+                            "SELECT state FROM generations WHERE gen_id=?",
+                            (gid,)).fetchone()
+                    if fresh is not None and fresh["state"] in GONE_STATES:
+                        raise RuntimeError(
+                            "generation %s is no longer available (%s)"
+                            % (gid, fresh["state"]))
+                    if g["state"] == "closed":
+                        # closed proofs are checked immediately: a missing or
+                        # mismatched file is a genuine failure, not a race.
+                        raise RuntimeError(
+                            "generation %s failed close-proof verification"
+                            % gid)
+                    break
+            if ok:
+                break
+            if time.monotonic() > deadline:
+                raise RuntimeError("close proof could not be verified")
+            time.sleep(self.seal_retry_interval)
+
+        final_name = _bundle_name(ticket_no)
+        final_path = os.path.join(self.evidence_dir, final_name)
+        tmp_path = final_path + ".tmp"
+        manifest_ranges = []
+        # Open every source file once; verify identity/close proof by hashing
+        # the WHOLE file while streaming (bounded memory, one pass per file).
+        handles = {}
+        try:
+            for r in ranges:
+                g = gens[r["gen_id"]]
+                # opening + identity check; full hash verified below/at close
+                fh = handles.get(r["gen_id"])
+                if fh is None:
+                    fh = open(g["path"], "rb")
+                    st = os.fstat(fh.fileno())
+                    if st.st_ino != g["inode"]:
+                        raise RuntimeError(
+                            "generation %s file replaced" % r["gen_id"])
+                    if g["size"] is not None and st.st_size != g["size"]:
+                        raise RuntimeError(
+                            "generation %s size mismatch with close proof"
+                            % r["gen_id"])
+                    handles[r["gen_id"]] = fh
+
+            with tarfile.open(tmp_path, "w") as tar:
+                # 1. raw bytes, one member per merged range (streamed)
+                for r in ranges:
+                    g = gens[r["gen_id"]]
+                    fh = handles[r["gen_id"]]
+                    reader = _RangeReader(fh, r["start"], r["end"])
+                    name = "ranges/%03d-%s-%d-%d.bin" % (
+                        r["ordinal"], r["gen_id"][:12], r["start"], r["end"])
+                    info = tarfile.TarInfo(name)
+                    info.size = r["end"] - r["start"]
+                    tar.addfile(info, reader)
+                    digest = reader.hexdigest()
+                    manifest_ranges.append({
+                        "ordinal": r["ordinal"], "source": r["source"],
+                        "gen_id": r["gen_id"], "seq": r["seq"],
+                        "start": r["start"], "end": r["end"],
+                        "bytes": r["end"] - r["start"], "sha256": digest,
+                        "member": name})
+                    with self.lock:
+                        self.db.execute(
+                            "UPDATE evidence_ranges SET sha256=? WHERE ticket_no=?"
+                            " AND ordinal=?", (digest, ticket_no, r["ordinal"]))
+                manifest = {
+                    "ticket_no": ticket_no,
+                    "generated_at": time.time(),
+                    "ranges": manifest_ranges,
+                    "total_bytes": sum(m["bytes"] for m in manifest_ranges),
+                }
+                mbytes = _manifest_bytes(manifest)
+                info = tarfile.TarInfo("manifest.json")
+                info.size = len(mbytes)
+                tar.addfile(info, io.BytesIO(mbytes))
+                # 2. verify each source file's full close proof (full hash)
+                for gid, fh in handles.items():
+                    g = gens[gid]
+                    if not _verify_handle_proof(fh, g, self.evidence_chunk):
+                        raise RuntimeError(
+                            "generation %s failed close-proof verification"
+                            % gid)
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+        finally:
+            for fh in handles.values():
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+
+        manifest_sha = hashlib.sha256(mbytes).hexdigest()
+        os.replace(tmp_path, final_path)
+        bundle_bytes = os.path.getsize(final_path)
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._ticket(ticket_no)
+                if row is None or row["state"] != "sealing":
+                    # deleted/terminal while we were sealing: discard
+                    self.db.execute("COMMIT")
+                    try:
+                        os.unlink(final_path)
+                    except FileNotFoundError:
+                        pass
+                    return
+                now = time.time()
+                self.db.execute(
+                    "UPDATE evidence_tickets SET state='sealed', sealed_at=?,"
+                    " updated_at=?, manifest_sha256=?, bundle_path=?,"
+                    " bundle_bytes=? WHERE ticket_no=?",
+                    (now, now, manifest_sha, final_path, bundle_bytes, ticket_no))
+                self.db.execute(
+                    "DELETE FROM evidence_holds WHERE ticket_no=?", (ticket_no,))
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+
     # ---------------------------------------------------------------- status
 
     def status(self):
@@ -644,6 +1364,14 @@ class LogService:
             subs = [dict(r) for r in self.db.execute(
                 "SELECT * FROM subscribers ORDER BY created_at").fetchall()]
             total = self._total_bytes()
+            used_evidence = self.db.execute(
+                "SELECT COALESCE(SUM(charge_bytes),0) AS t FROM evidence_tickets"
+                " WHERE state IN (%s)" %
+                ",".join("?" * len(EVIDENCE_BILLED_STATES)),
+                EVIDENCE_BILLED_STATES).fetchone()["t"]
+            evidence_counts = {r["state"]: r["n"] for r in self.db.execute(
+                "SELECT state, COUNT(*) AS n FROM evidence_tickets GROUP BY state"
+            ).fetchall()}
         by_source = {}
         for g in gens:
             src = by_source.setdefault(g["source"], {
@@ -663,7 +1391,12 @@ class LogService:
                 "ack": {"seq": s["ack_seq"], "idx": s["ack_idx"]}}
                 for s in subs],
             "retention": {"max_bytes": self.get_retention(),
-                          "total_bytes": total}}
+                          "total_bytes": total},
+            "evidence": {
+                "quota_bytes": self.get_evidence_quota(),
+                "used_bytes": used_evidence,
+                "ticket_counts": evidence_counts,
+            }}
 
 
 # ------------------------------------------------------------------ HTTP API
@@ -677,6 +1410,22 @@ class AckReq(BaseModel):
 
 
 class RetentionReq(BaseModel):
+    max_bytes: int | None
+
+
+class EvidenceRangeReq(BaseModel):
+    source: str
+    gen_id: str
+    start: int
+    end: int
+
+
+class EvidenceSubmitReq(BaseModel):
+    ticket_no: str
+    ranges: list[EvidenceRangeReq]
+
+
+class EvidenceQuotaReq(BaseModel):
     max_bytes: int | None
 
 
@@ -837,6 +1586,44 @@ def create_app(svc: LogService) -> FastAPI:
     def reclaim_now():
         return svc.reclaim()
 
+    # -------------------------------------------------------------- evidence
+
+    @app.post("/evidence", status_code=201)
+    def submit_evidence(req: EvidenceSubmitReq):
+        ticket, created = svc.submit_evidence(
+            req.ticket_no, [r.model_dump() for r in req.ranges])
+        # 201 for a newly accepted request, 200 when an equivalent retry
+        # returned the already-existing ticket.
+        return JSONResponse(status_code=201 if created else 200, content=ticket)
+
+    @app.get("/evidence/{ticket_no}")
+    def evidence_status(ticket_no: str):
+        return svc.get_evidence(ticket_no)
+
+    @app.get("/evidence/{ticket_no}/download")
+    def evidence_download(ticket_no: str):
+        info = svc.get_evidence(ticket_no, include_bundle_path=True)
+        if info["state"] != "sealed":
+            raise HTTPException(
+                409, "ticket is not sealed (state=%s)" % info["state"])
+        path = info.get("bundle_path")
+        if not path or not os.path.exists(path):
+            raise HTTPException(410, "sealed bundle is missing")
+        return FileResponse(path, media_type="application/x-tar",
+                            filename="%s.tar" % ticket_no)
+
+    @app.delete("/evidence/{ticket_no}")
+    def delete_evidence(ticket_no: str):
+        return svc.delete_evidence(ticket_no)
+
+    @app.put("/admin/evidence-quota")
+    def set_evidence_quota(req: EvidenceQuotaReq):
+        if req.max_bytes is not None and req.max_bytes < 0:
+            raise HTTPException(400, "max_bytes must be >= 0 or null")
+        svc.set_evidence_quota(req.max_bytes)
+        return {"ok": True, "max_bytes": svc.get_evidence_quota(),
+                "used_bytes": svc.evidence_used_bytes()}
+
     return app
 
 
@@ -851,6 +1638,16 @@ def main(argv=None):
     ap.add_argument("--port", type=int, required=True)
     ap.add_argument("--scan-interval", type=float, default=0.2)
     ap.add_argument("--retention-max-bytes", type=int, default=None)
+    ap.add_argument("--evidence-dir", default=None,
+                    help="directory for sealed evidence bundles "
+                         "(default: <db dir>/evidence)")
+    ap.add_argument("--evidence-max-bytes", type=int, default=None,
+                    help="evidence byte quota (sum of merged range bytes of "
+                         "pending+sealed tickets)")
+    ap.add_argument("--evidence-chunk-bytes", type=int, default=1 << 20,
+                    help="streaming chunk size for sealing/downloads")
+    ap.add_argument("--seal-ready-timeout", type=float, default=30.0,
+                    help="how long sealing waits for close-proof re-verification")
     args = ap.parse_args(argv)
 
     sources = {}
@@ -868,7 +1665,11 @@ def main(argv=None):
             log_names[name] = logname
 
     svc = LogService(sources, args.db, scan_interval=args.scan_interval,
-                     log_names=log_names)
+                     log_names=log_names,
+                     evidence_dir=args.evidence_dir,
+                     evidence_max_bytes=args.evidence_max_bytes,
+                     evidence_chunk=args.evidence_chunk_bytes,
+                     seal_ready_timeout=args.seal_ready_timeout)
     if args.retention_max_bytes is not None:
         svc.set_retention(args.retention_max_bytes)
     app = create_app(svc)
