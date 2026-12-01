@@ -396,7 +396,23 @@ def test_delete_releases_quota_and_tombstones(env):
     g = sealed_gens(env, 1)[0]
     client = env.service.client()
     assert submit(client, "D", [rng(g, 0, A_END)]).status_code == 201
-    assert client.delete("/evidence/D").status_code == 409   # not terminal
+    # A non-terminal ticket cannot be deleted (409).  The background sealer can
+    # race the HTTP round-trip, so keep submitting fresh tickets until one is
+    # still non-terminal when the delete arrives; clean up every ticket used.
+    def is_terminal(ticket):
+        return client.get("/evidence/%s" % ticket).json()["state"] in (
+            "sealed", "failed", "deleted")
+
+    n = 0
+    while True:
+        n += 1
+        ticket = "D-PRE%d" % n
+        assert submit(client, ticket, [rng(g, 0, A_END)]).status_code == 201
+        if client.delete("/evidence/%s" % ticket).status_code == 409:
+            wait_state(env, ticket, "sealed")
+            assert client.delete("/evidence/%s" % ticket).status_code == 200
+            break
+        assert n < 25, "never observed a non-terminal ticket to delete"
     wait_state(env, "D", "sealed")
     before = client.get("/status").json()["evidence"]["used_bytes"]
     d = client.delete("/evidence/D")

@@ -25,11 +25,13 @@ streams records to subscribers over HTTP (NDJSON).  Guarantees:
 import argparse
 import asyncio
 import base64
+import codecs
 import hashlib
 import hmac
 import io
 import json
 import os
+import queue
 import secrets
 import sqlite3
 import tarfile
@@ -225,7 +227,47 @@ CREATE TABLE IF NOT EXISTS monitor_coverage (
     lossy   INTEGER NOT NULL,     -- 1: incomplete bytes / cached hole
     PRIMARY KEY (gen_id, idx)
 );
+
+-- ------------------------------------------------- managed (HTTP) log sources
+-- A batch registers the exact bodies (byte count + SHA-256) of >=2 managed
+-- sources.  Each body is uploaded separately; staging creates NO generation
+-- rows, so registration/uploads are invisible to subscribers and never move a
+-- tail subscription's position.  A successful commit publishes every body at
+-- once: the per-source generations are first built hidden (verified=0), then a
+-- single transaction makes them all visible and marks the batch 'committed' --
+-- the common visibility boundary.  Terminal batch numbers are tombstones and
+-- may never be reused.
+CREATE TABLE IF NOT EXISTS managed_batches (
+    batch_no   TEXT PRIMARY KEY,
+    request_key TEXT NOT NULL,    -- canonical hash of the registered bodies
+    state      TEXT NOT NULL,     -- staging | committed | aborted
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    committed_at REAL,
+    aborted_at REAL,
+    result     TEXT               -- stable publish result, set on commit
+);
+CREATE TABLE IF NOT EXISTS managed_batch_sources (
+    batch_no  TEXT NOT NULL,
+    source    TEXT NOT NULL,
+    ordinal   INTEGER NOT NULL,   -- registration order inside the batch
+    size      INTEGER NOT NULL,   -- registered body byte count
+    sha256    TEXT NOT NULL,      -- registered body SHA-256 (hex)
+    upload_state TEXT NOT NULL,   -- pending | uploaded | failed
+    uploaded_size INTEGER,
+    uploaded_sha256 TEXT,
+    staged_path TEXT,             -- immutable validated body (upload dir)
+    gen_id    TEXT,               -- published generation (after commit)
+    seq       INTEGER,
+    PRIMARY KEY (batch_no, source)
+);
 """
+
+# Additional columns for databases created before managed sources existed.
+SVC_SCHEMA_MIGRATIONS = (
+    "ALTER TABLE generations ADD COLUMN kind TEXT NOT NULL DEFAULT 'file'",
+    "ALTER TABLE generations ADD COLUMN batch_no TEXT",
+)
 
 OPEN_STATES = ("open", "closed")          # generations that may be served
 GONE_STATES = ("deleting", "deleted", "lost")
@@ -243,6 +285,17 @@ MON_COVERAGE_CAP = 50000
 MON_MAX_ALERT_BATCH = 500
 MON_KIND_START = "round_start"
 MON_KIND_WATERMARK = "watermark"
+
+# Managed (HTTP) log sources.
+MANAGED_BATCH_STAGING = "staging"
+MANAGED_BATCH_COMMITTED = "committed"
+MANAGED_BATCH_ABORTED = "aborted"
+MANAGED_UPLOAD_PENDING = "pending"
+MANAGED_UPLOAD_UPLOADED = "uploaded"
+MANAGED_UPLOAD_FAILED = "failed"
+MANAGED_MAX_LINE_BYTES = 64 * 1024       # including the terminating newline
+MANAGED_INDEX_CHUNK = 2000               # records inserted per chunk (bounded tx)
+MANAGED_COPY_CHUNK = 1 << 20             # streaming copy block (1 MiB)
 
 
 def _canon_ranges(ranges):
@@ -385,11 +438,19 @@ class LogService:
     def __init__(self, sources, db_path, scan_interval=0.2, log_names=None,
                  evidence_dir=None, evidence_max_bytes=None,
                  evidence_chunk=1 << 20, seal_ready_timeout=30.0,
-                 seal_retry_interval=0.2):
+                 seal_retry_interval=0.2, managed_sources=None,
+                 managed_dir=None):
         # sources: {name: directory}; log_names: optional {name: fixed file
         # name} pinning each source to a single monitored file name.
         self.sources = {n: os.path.abspath(d) for n, d in sources.items()}
         self.log_names = log_names or {}
+        # Managed sources are written over HTTP in batches; they share the
+        # subscriber/record machinery but have no writer-process directory.
+        self.managed_sources = set(managed_sources or ())
+        conflict = self.managed_sources & set(self.sources)
+        if conflict:
+            raise ValueError("managed source name collides with a file source: %s"
+                             % sorted(conflict))
         self.scan_interval = scan_interval
         self.db = sqlite3.connect(db_path, check_same_thread=False,
                                   isolation_level=None)
@@ -397,6 +458,7 @@ class LogService:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA busy_timeout=30000")
         self.db.executescript(SVC_SCHEMA)
+        self._migrate_schema()
         self.lock = threading.RLock()          # serializes all DB access
         self.readers = {}                      # gen_id -> active HTTP readers
         self.readers_lock = threading.Lock()
@@ -404,6 +466,18 @@ class LogService:
         self._verify_failures = {}             # gen_id -> (count, path, inode)
         self._read_retries = {}                # (gen_id, idx) -> attempts
         self._coverage_cache = {}              # gen_id -> {idx: (line, lossy)}
+        # Managed batch bodies live next to the service database unless an
+        # explicit directory is given.  Staging and published bodies use
+        # separate subdirectories so recovery can tell them apart.
+        self.managed_dir = os.path.abspath(
+            managed_dir or os.path.join(os.path.dirname(os.path.abspath(db_path)),
+                                        "managed"))
+        self.managed_staging_dir = os.path.join(self.managed_dir, "staging")
+        self.managed_pub_dir = os.path.join(self.managed_dir, "published")
+        os.makedirs(self.managed_staging_dir, exist_ok=True)
+        os.makedirs(self.managed_pub_dir, exist_ok=True)
+        self._batch_locks = {}
+        self._batch_locks_guard = threading.Lock()
         # evidence sealing: bundles live next to the service database unless
         # an explicit directory is given.
         self.evidence_dir = os.path.abspath(
@@ -425,14 +499,41 @@ class LogService:
         self._start_sealer()
         self._start_monitor()
 
+    def _migrate_schema(self):
+        """Apply additive ALTERs to databases created before managed sources."""
+        cols = {r["name"] for r in
+                self.db.execute("PRAGMA table_info(generations)").fetchall()}
+        for stmt in SVC_SCHEMA_MIGRATIONS:
+            col = stmt.split("ADD COLUMN")[1].split()[0]
+            if col not in cols:
+                self.db.execute(stmt)
+
     # ------------------------------------------------------------------ util
+
+    def is_managed(self, source):
+        return source in self.managed_sources
+
+    def known_source(self, source):
+        return source in self.sources or source in self.managed_sources
+
+    def _batch_lock(self, batch_no):
+        with self._batch_locks_guard:
+            lk = self._batch_locks.get(batch_no)
+            if lk is None:
+                lk = threading.RLock()
+                self._batch_locks[batch_no] = lk
+            return lk
 
     def _startup(self):
         with self.lock:
             # After a restart every generation must be re-verified against
             # the actual file on disk before anything is served from it.
+            # Managed generations are immutable published bodies that were
+            # content-verified (size + SHA-256) at upload time; rows left with
+            # verified=0 are unfinished commits and are recovered below.
             self.db.execute(
-                "UPDATE generations SET verified=0 WHERE state NOT IN ('deleted','lost')")
+                "UPDATE generations SET verified=0 WHERE state NOT IN "
+                "('deleted','lost') AND COALESCE(kind,'file')='file'")
             rows = self.db.execute(
                 "SELECT * FROM generations WHERE state='deleting'").fetchall()
             if self._meta("secret") is None:
@@ -441,6 +542,10 @@ class LogService:
             # A crash between marking and unlinking: finish the approved
             # deletion (the decision was already committed).
             self._delete_file_and_mark(dict(r))
+        # Recover managed batch state: committed batches must never be left
+        # half-published, and staged bodies already fully uploaded must stay
+        # committable after the interruption.
+        self._managed_recover()
         # A ticket that was mid-seal when the service died is retried from
         # scratch: the bundle is only published by an atomic final rename, so
         # any partial file under a temporary name is discarded and the hold
@@ -1105,7 +1210,7 @@ class LogService:
                 # Resolve selected generations and verify close proofs.
                 gens = {}
                 for it in canon:
-                    if it["source"] not in self.sources:
+                    if not self.known_source(it["source"]):
                         raise HTTPException(404, "unknown source: %s" % it["source"])
                     g = self.db.execute(
                         "SELECT * FROM generations WHERE gen_id=? AND source=?",
@@ -2393,6 +2498,721 @@ class LogService:
                     self.db.execute("ROLLBACK")
                     raise
 
+    # =============================================================== managed
+    # Managed sources receive log bodies over HTTP in registered batches.
+    # Staging is fully invisible to subscribers (no generation rows exist); a
+    # commit publishes every participating body at once as ordinary closed,
+    # verified, fully indexed generations, so subscriptions, cursors, acks,
+    # invalidation, retention, evidence and monitoring all work unchanged.
+
+    class _BodyError(Exception):
+        """A failed upload validation; carries the HTTP status to return."""
+
+        def __init__(self, status, message):
+            super().__init__(message)
+            self.status = status
+            self.message = message
+
+    def _staging_path(self, batch_no, source):
+        safe_batch = "".join(c if (c.isalnum() or c in "-_.") else "_"
+                             for c in batch_no)
+        safe_source = "".join(c if (c.isalnum() or c in "-_.") else "_"
+                              for c in source)
+        return os.path.join(self.managed_staging_dir,
+                            "%s.%s.body" % (safe_batch, safe_source))
+
+    def _published_path(self, gen_id):
+        return os.path.join(self.managed_pub_dir, "%s.log" % gen_id)
+
+    def _managed_next_seq(self, source):
+        """Next never-reused per-source sequence, persisted in meta."""
+        key = "managed_seq:%s" % source
+        row = self.db.execute("SELECT value FROM meta WHERE key=?",
+                              (key,)).fetchone()
+        seq = int(row["value"]) if row else 0
+        self.db.execute(
+            "INSERT INTO meta(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, str(seq + 1)))
+        return seq
+
+    @staticmethod
+    def _managed_request_key(entries):
+        canon = sorted((e["source"], int(e["size"]), e["sha256"].lower())
+                       for e in entries)
+        return hashlib.sha256(
+            json.dumps(canon, separators=(",", ":")).encode()).hexdigest()
+
+    def _validate_managed_entries(self, entries):
+        if not isinstance(entries, list) or len(entries) < 2:
+            raise HTTPException(
+                400, "a batch must register at least two managed sources")
+        norm = []
+        seen = set()
+        for e in entries:
+            if not isinstance(e, dict):
+                raise HTTPException(400, "each body needs source, size, sha256")
+            source = e.get("source")
+            size = e.get("size")
+            digest = e.get("sha256")
+            if not isinstance(source, str) or not source:
+                raise HTTPException(400, "source must be a non-empty string")
+            if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+                raise HTTPException(400, "size must be a positive integer")
+            if not isinstance(digest, str) or len(digest) != 64 \
+                    or any(c not in "0123456789abcdefABCDEF" for c in digest):
+                raise HTTPException(400, "sha256 must be 64 hex characters")
+            if source in seen:
+                raise HTTPException(400, "duplicate source in batch: %s" % source)
+            if source not in self.managed_sources:
+                if source in self.sources:
+                    raise HTTPException(
+                        400, "%s is a file source, not a managed source" % source)
+                raise HTTPException(404, "unknown managed source: %s" % source)
+            seen.add(source)
+            norm.append({"source": source, "size": size,
+                         "sha256": digest.lower()})
+        return norm
+
+    def register_managed_batch(self, batch_no, entries):
+        """Register a batch (>=2 managed sources with exact byte count and
+        SHA-256 per body).  Same batch number + same registration is an
+        idempotent retry returning the original state; any changed
+        registration is a 409 conflict.  Terminal batch numbers are
+        tombstones and can never be reused."""
+        if not isinstance(batch_no, str) or not batch_no.strip():
+            raise HTTPException(400, "batch_no must be a non-empty string")
+        if len(batch_no) > 200:
+            raise HTTPException(400, "batch_no too long")
+        norm = self._validate_managed_entries(entries)
+        key = self._managed_request_key(norm)
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self.db.execute(
+                    "SELECT * FROM managed_batches WHERE batch_no=?",
+                    (batch_no,)).fetchone()
+                if existing is not None:
+                    if existing["state"] == MANAGED_BATCH_ABORTED:
+                        # Terminal tombstone: the number can never be reused,
+                        # even with the original registration.
+                        raise HTTPException(
+                            409, "batch_no %s was aborted and cannot be reused"
+                            % batch_no)
+                    if existing["request_key"] != key:
+                        raise HTTPException(
+                            409, "batch_no %s already exists with a different "
+                                 "registration" % batch_no)
+                    self.db.execute("COMMIT")
+                    return self.get_managed_batch(batch_no), False
+                now = time.time()
+                self.db.execute(
+                    "INSERT INTO managed_batches(batch_no, request_key, state,"
+                    " created_at, updated_at) VALUES (?,?, 'staging', ?, ?)",
+                    (batch_no, key, now, now))
+                for ordinal, e in enumerate(norm):
+                    self.db.execute(
+                        "INSERT INTO managed_batch_sources(batch_no, source,"
+                        " ordinal, size, sha256, upload_state) VALUES"
+                        " (?,?,?,?,?, 'pending')",
+                        (batch_no, e["source"], ordinal, e["size"], e["sha256"]))
+                self.db.execute("COMMIT")
+            except HTTPException:
+                self.db.execute("ROLLBACK")
+                raise
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+        return self.get_managed_batch(batch_no), True
+
+    def _managed_source_row(self, batch_no, source):
+        return self.db.execute(
+            "SELECT * FROM managed_batch_sources WHERE batch_no=? AND source=?",
+            (batch_no, source)).fetchone()
+
+    def upload_managed_body(self, batch_no, source, chunks):
+        """Stream one registered body to disk with bounded memory, validating
+        non-empty UTF-8, newline-terminated lines (<=64 KiB incl. newline),
+        exact registered size and SHA-256.  Interrupted/failed uploads leave
+        the source pending (re-uploadable); a completed upload is atomic.
+
+        ``chunks`` is an iterator of ``bytes`` blocks."""
+        with self._batch_lock(batch_no):
+            with self.lock:
+                self.db.execute("BEGIN IMMEDIATE")
+                try:
+                    batch = self.db.execute(
+                        "SELECT * FROM managed_batches WHERE batch_no=?",
+                        (batch_no,)).fetchone()
+                    if batch is None:
+                        raise HTTPException(404, "unknown batch")
+                    row = self._managed_source_row(batch_no, source)
+                    if row is None:
+                        raise HTTPException(
+                            404, "source %s is not part of batch %s"
+                            % (source, batch_no))
+                    if batch["state"] == MANAGED_BATCH_ABORTED:
+                        raise HTTPException(409, "batch %s was aborted" % batch_no)
+                    if batch["state"] == MANAGED_BATCH_COMMITTED:
+                        raise HTTPException(
+                            409, "batch %s is already committed" % batch_no)
+                    want_size, want_sha = row["size"], row["sha256"]
+                    already_uploaded = (
+                        row["upload_state"] == MANAGED_UPLOAD_UPLOADED)
+                    self.db.execute("COMMIT")
+                except HTTPException:
+                    self.db.execute("ROLLBACK")
+                    raise
+                except Exception:
+                    self.db.execute("ROLLBACK")
+                    raise
+
+            final_path = self._staging_path(batch_no, source)
+            tmp_path = final_path + ".tmp"
+            try:
+                actual_size, actual_sha = self._stream_validate_body(
+                    chunks, tmp_path, want_size, want_sha)
+                if already_uploaded:
+                    # Idempotent retry: only a byte-identical body is accepted;
+                    # the stored, validated body is never overwritten.
+                    self._safe_unlink(tmp_path)
+                    if actual_sha != want_sha or actual_size != want_size:
+                        raise HTTPException(
+                            409, "source %s of batch %s already has a different "
+                                 "uploaded body" % (source, batch_no))
+                    return self.get_managed_batch(batch_no)
+                os.replace(tmp_path, final_path)
+            except self._BodyError as exc:
+                self._safe_unlink(tmp_path)
+                self._mark_upload_failed(batch_no, source)
+                raise HTTPException(exc.status, exc.message)
+            except HTTPException:
+                self._safe_unlink(tmp_path)
+                raise
+            except Exception as exc:
+                self._safe_unlink(tmp_path)
+                self._mark_upload_failed(batch_no, source)
+                raise HTTPException(400, "upload failed: %r" % (exc,))
+
+            with self.lock:
+                self.db.execute("BEGIN IMMEDIATE")
+                try:
+                    batch = self.db.execute(
+                        "SELECT * FROM managed_batches WHERE batch_no=?",
+                        (batch_no,)).fetchone()
+                    if batch["state"] != MANAGED_BATCH_STAGING:
+                        # aborted while the bytes were in flight: release them
+                        self.db.execute("COMMIT")
+                        self._safe_unlink(final_path)
+                        raise HTTPException(
+                            409, "batch %s is no longer staging" % batch_no)
+                    self.db.execute(
+                        "UPDATE managed_batch_sources SET upload_state='uploaded',"
+                        " uploaded_size=?, uploaded_sha256=?, staged_path=?"
+                        " WHERE batch_no=? AND source=?",
+                        (actual_size, actual_sha, final_path, batch_no, source))
+                    self.db.execute(
+                        "UPDATE managed_batches SET updated_at=? WHERE batch_no=?",
+                        (time.time(), batch_no))
+                    self.db.execute("COMMIT")
+                except HTTPException:
+                    self.db.execute("ROLLBACK")
+                    raise
+                except Exception:
+                    self.db.execute("ROLLBACK")
+                    raise
+            return self.get_managed_batch(batch_no)
+
+    def _mark_upload_failed(self, batch_no, source):
+        with self.lock:
+            self.db.execute(
+                "UPDATE managed_batch_sources SET upload_state='failed'"
+                " WHERE batch_no=? AND source=? AND upload_state!='uploaded'",
+                (batch_no, source))
+
+    @classmethod
+    def _stream_validate_body(cls, chunks, dst, want_size, want_sha):
+        """Stream ``chunks`` into ``dst`` while validating:
+
+          * non-empty body;
+          * strict UTF-8 (incremental decoder, bounded memory);
+          * every line ends with LF and is <= 64 KiB including the LF;
+          * exact registered byte count and SHA-256.
+
+        Returns ``(size, sha256_hex)``; raises ``_BodyError`` on any violation.
+        Memory use is bounded regardless of body size."""
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
+        hasher = hashlib.sha256()
+        total = 0
+        saw_byte = False
+        line_start = 0
+        try:
+            with open(dst, "wb") as f:
+                for chunk in chunks:
+                    if not chunk:
+                        continue
+                    if isinstance(chunk, str):
+                        chunk = chunk.encode("utf-8")
+                    if not isinstance(chunk, (bytes, bytearray)):
+                        raise cls._BodyError(400, "body must be raw bytes")
+                    chunk = bytes(chunk)
+                    saw_byte = True
+                    base = total
+                    total += len(chunk)
+                    if total > want_size:
+                        raise cls._BodyError(
+                            413, "body exceeds registered %d bytes" % want_size)
+                    hasher.update(chunk)
+                    f.write(chunk)
+                    # UTF-8 validation incrementally (only decoder state is held)
+                    try:
+                        decoder.decode(chunk, final=False)
+                    except UnicodeDecodeError as exc:
+                        raise cls._BodyError(400, "body is not valid UTF-8: %s"
+                                             % exc.reason)
+                    # per-line byte length, newlines included
+                    j = 0
+                    while True:
+                        nl = chunk.find(b"\n", j)
+                        if nl < 0:
+                            break
+                        line_bytes = base + nl + 1 - line_start
+                        if line_bytes > MANAGED_MAX_LINE_BYTES:
+                            raise cls._BodyError(
+                                400, "line of %d bytes exceeds %d KiB limit"
+                                % (line_bytes, MANAGED_MAX_LINE_BYTES // 1024))
+                        line_start = base + nl + 1
+                        j = nl + 1
+                try:
+                    decoder.decode(b"", final=True)
+                except UnicodeDecodeError as exc:
+                    raise cls._BodyError(400, "body is not valid UTF-8: %s"
+                                         % exc.reason)
+        except cls._BodyError:
+            raise
+        except OSError as exc:
+            raise cls._BodyError(400, "cannot store body: %r" % (exc,))
+        if not saw_byte or total == 0:
+            raise cls._BodyError(400, "body must be non-empty")
+        if line_start != total:
+            raise cls._BodyError(
+                400, "every line must end with a newline character")
+        if total != want_size:
+            raise cls._BodyError(
+                400, "body size %d does not match registered %d bytes"
+                % (total, want_size))
+        digest = hasher.hexdigest()
+        if digest != want_sha:
+            raise cls._BodyError(
+                400, "body SHA-256 %s does not match registered %s"
+                % (digest, want_sha))
+        return total, digest
+
+    def commit_managed_batch(self, batch_no):
+        """Publish all bodies of a batch as one common visibility boundary.
+
+        Only succeeds when every registered body is fully uploaded.  The
+        per-source generations are first built hidden (verified=0) and
+        indexed, then a single transaction makes them all visible and marks
+        the batch committed: a crash can never expose part of a batch, and a
+        retry after commit returns the same publish result without appending
+        records again."""
+        with self._batch_lock(batch_no):
+            with self.lock:
+                self.db.execute("BEGIN IMMEDIATE")
+                try:
+                    batch = self.db.execute(
+                        "SELECT * FROM managed_batches WHERE batch_no=?",
+                        (batch_no,)).fetchone()
+                    if batch is None:
+                        raise HTTPException(404, "unknown batch")
+                    if batch["state"] == MANAGED_BATCH_COMMITTED:
+                        self.db.execute("COMMIT")
+                        return json.loads(batch["result"]), False
+                    if batch["state"] == MANAGED_BATCH_ABORTED:
+                        raise HTTPException(409, "batch %s was aborted" % batch_no)
+                    srcs = [dict(r) for r in self.db.execute(
+                        "SELECT * FROM managed_batch_sources WHERE batch_no=?"
+                        " ORDER BY ordinal", (batch_no,)).fetchall()]
+                    missing = [s["source"] for s in srcs
+                               if s["upload_state"] != MANAGED_UPLOAD_UPLOADED
+                               or not s["staged_path"]
+                               or not os.path.exists(s["staged_path"])]
+                    if missing:
+                        raise HTTPException(
+                            409, "batch is not complete; missing or failed "
+                                 "uploads: %s" % ", ".join(missing))
+                    self.db.execute("COMMIT")
+                except HTTPException:
+                    self.db.execute("ROLLBACK")
+                    raise
+                except Exception:
+                    self.db.execute("ROLLBACK")
+                    raise
+
+            # Phase 1: build hidden generations (invisible to subscribers;
+            # recovered/rolled back on crash).  Each body is immutable and was
+            # fully validated at upload time.
+            plan = []
+            try:
+                for s in srcs:
+                    gen_id = uuid.uuid4().hex
+                    with self.lock:
+                        seq = self._managed_next_seq(s["source"])
+                    final_path = self._published_path(gen_id)
+                    try:
+                        self._link_or_copy(s["staged_path"], final_path)
+                        record_count = self._index_managed_body(
+                            gen_id, s["source"], seq, final_path, s["size"],
+                            s["sha256"], batch_no)
+                    except Exception:
+                        # the published file may exist without a generation row
+                        # (indexing failed before/while inserting): remove it so
+                        # the row-based rollback cannot leave an orphan file
+                        self._safe_unlink(final_path)
+                        raise
+                    plan.append({"source": s["source"], "gen_id": gen_id,
+                                 "seq": seq, "path": final_path,
+                                 "size": s["size"], "sha256": s["sha256"],
+                                 "record_count": record_count})
+            except Exception:
+                # Roll back every hidden generation this attempt created,
+                # including one whose indexing failed before it reached
+                # ``plan``; staged bodies stay intact so the batch can be
+                # committed again.
+                self._discard_managed_attempt(batch_no)
+                raise
+
+            # Phase 2: the single atomic visibility boundary.
+            now = time.time()
+            with self.lock:
+                self.db.execute("BEGIN IMMEDIATE")
+                try:
+                    fresh = self.db.execute(
+                        "SELECT state FROM managed_batches WHERE batch_no=?",
+                        (batch_no,)).fetchone()
+                    if fresh is None or fresh["state"] != MANAGED_BATCH_STAGING:
+                        raise HTTPException(
+                            409, "batch %s is no longer staging" % batch_no)
+                    for p in plan:
+                        self.db.execute(
+                            "UPDATE generations SET verified=1 WHERE gen_id=?",
+                            (p["gen_id"],))
+                        self.db.execute(
+                            "UPDATE managed_batch_sources SET gen_id=?, seq=?"
+                            " WHERE batch_no=? AND source=?",
+                            (p["gen_id"], p["seq"], batch_no, p["source"]))
+                    result = {
+                        "batch_no": batch_no,
+                        "state": MANAGED_BATCH_COMMITTED,
+                        "committed_at": now,
+                        "sources": [{
+                            "source": p["source"], "gen_id": p["gen_id"],
+                            "seq": p["seq"], "size": p["size"],
+                            "sha256": p["sha256"],
+                            "record_count": p["record_count"]}
+                            for p in plan],
+                    }
+                    self.db.execute(
+                        "UPDATE managed_batches SET state='committed',"
+                        " committed_at=?, updated_at=?, result=? WHERE batch_no=?",
+                        (now, now, json.dumps(result, sort_keys=True), batch_no))
+                    self.db.execute("COMMIT")
+                except Exception:
+                    self.db.execute("ROLLBACK")
+                    self._discard_managed_attempt(batch_no)
+                    raise
+            # Staging copies are no longer needed once publication is durable.
+            for s in srcs:
+                self._safe_unlink(s["staged_path"])
+            return result, True
+
+    def abort_managed_batch(self, batch_no):
+        """Abort an uncommitted batch and release its staged bodies.
+        Committed batches can never be aborted.  Idempotent."""
+        with self._batch_lock(batch_no):
+            with self.lock:
+                self.db.execute("BEGIN IMMEDIATE")
+                try:
+                    batch = self.db.execute(
+                        "SELECT * FROM managed_batches WHERE batch_no=?",
+                        (batch_no,)).fetchone()
+                    if batch is None:
+                        raise HTTPException(404, "unknown batch")
+                    if batch["state"] == MANAGED_BATCH_COMMITTED:
+                        raise HTTPException(
+                            409, "committed batch %s cannot be aborted" % batch_no)
+                    if batch["state"] == MANAGED_BATCH_ABORTED:
+                        self.db.execute("COMMIT")
+                        return self.get_managed_batch(batch_no), False
+                    srcs = [dict(r) for r in self.db.execute(
+                        "SELECT * FROM managed_batch_sources WHERE batch_no=?",
+                        (batch_no,)).fetchall()]
+                    self.db.execute(
+                        "UPDATE managed_batches SET state='aborted', aborted_at=?,"
+                        " updated_at=? WHERE batch_no=?",
+                        (time.time(), time.time(), batch_no))
+                    self.db.execute("COMMIT")
+                except HTTPException:
+                    self.db.execute("ROLLBACK")
+                    raise
+                except Exception:
+                    self.db.execute("ROLLBACK")
+                    raise
+            for s in srcs:
+                if s["staged_path"]:
+                    self._safe_unlink(s["staged_path"])
+            with self.lock:
+                self.db.execute(
+                    "UPDATE managed_batch_sources SET staged_path=NULL,"
+                    " uploaded_size=NULL, uploaded_sha256=NULL,"
+                    " upload_state='failed' WHERE batch_no=?", (batch_no,))
+            return self.get_managed_batch(batch_no), True
+
+    def _link_or_copy(self, src, dst):
+        """Publish an immutable body: hard link when possible (same filesystem),
+        otherwise a bounded-memory streaming copy, fsynced before it is used."""
+        try:
+            os.link(src, dst)
+        except OSError:
+            with open(src, "rb") as fin, open(dst, "wb") as fout:
+                while True:
+                    block = fin.read(MANAGED_COPY_CHUNK)
+                    if not block:
+                        break
+                    fout.write(block)
+                fout.flush()
+                os.fsync(fout.fileno())
+
+    def _index_managed_body(self, gen_id, source, seq, path, size, sha256,
+                            batch_no):
+        """Create a hidden managed generation and index its newline-terminated
+        lines in bounded-size chunks.  Every line is complete (upload validation
+        guarantees a final newline), so no incomplete tail record exists.  The
+        body's size/SHA-256 were already proven during streaming upload."""
+        st = os.stat(path)
+        if st.st_size != size:
+            raise RuntimeError(
+                "managed body size changed before indexing: %s" % path)
+        inode = st.st_ino
+        now = time.time()
+        with self.lock:
+            self.db.execute(
+                "INSERT INTO generations(gen_id, source, seq, path, state,"
+                " inode, size, hash, verified, record_count, indexed_bytes,"
+                " indexed_final, created_at, closed_at, kind, batch_no)"
+                " VALUES (?,?,?, ?, 'closed', ?,?, ?, 0, 0, 0, 0, ?,?,"
+                " 'managed', ?)",
+                (gen_id, source, seq, path, inode, size, sha256,
+                 now, now, batch_no))
+        idx = 0
+        start = 0
+        chunk = []
+        with open(path, "rb") as f:
+            carry = b""
+            while True:
+                block = f.read(MANAGED_COPY_CHUNK)
+                if not block:
+                    break
+                data = carry + block
+                pos = 0
+                while True:
+                    nl = data.find(b"\n", pos)
+                    if nl < 0:
+                        carry = data[pos:]
+                        break
+                    chunk.append((idx, start + pos, start + nl + 1, 1))
+                    idx += 1
+                    pos = nl + 1
+                    if len(chunk) >= MANAGED_INDEX_CHUNK:
+                        self._insert_managed_records(gen_id, chunk,
+                                                     start + pos, idx)
+                        chunk = []
+                start += len(data) - len(carry)
+        if carry:
+            # Should be impossible: upload validation requires a final LF.
+            raise RuntimeError("managed body without final newline: %s" % path)
+        if idx == 0:
+            raise RuntimeError("managed body indexed no records: %s" % path)
+        self._insert_managed_records(gen_id, chunk, size, idx)
+        with self.lock:
+            self.db.execute(
+                "UPDATE generations SET indexed_bytes=?, record_count=?,"
+                " indexed_final=1 WHERE gen_id=?", (size, idx, gen_id))
+        return idx
+
+    def _insert_managed_records(self, gen_id, recs, indexed_bytes, record_count):
+        if not recs:
+            return
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                self.db.executemany(
+                    "INSERT INTO records(gen_id, idx, start, \"end\", complete)"
+                    " VALUES (?,?,?,?,1)",
+                    [(gen_id, i, s, e) for (i, s, e, _c) in recs])
+                self.db.execute(
+                    "UPDATE generations SET indexed_bytes=?, record_count=?"
+                    " WHERE gen_id=?", (indexed_bytes, record_count, gen_id))
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+
+    def _discard_managed_gen(self, gen_id, path):
+        """Remove an invisible (never published) generation attempt."""
+        with self.lock:
+            self.db.execute("DELETE FROM records WHERE gen_id=?", (gen_id,))
+            self.db.execute("DELETE FROM generations WHERE gen_id=? AND verified=0",
+                            (gen_id,))
+            self.db.execute(
+                "UPDATE managed_batch_sources SET gen_id=NULL, seq=NULL"
+                " WHERE gen_id=?", (gen_id,))
+        self._safe_unlink(path)
+
+    def _discard_managed_attempt(self, batch_no):
+        """Discard every hidden generation a (failed/rolled-back) commit
+        attempt created for the batch.  Consumed sequence numbers are never
+        reused, matching the never-reuse identity rule."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT gen_id, path FROM generations WHERE kind='managed'"
+                " AND batch_no=? AND verified=0", (batch_no,)).fetchall()
+        for r in rows:
+            self._discard_managed_gen(r["gen_id"], r["path"])
+
+    @staticmethod
+    def _safe_unlink(path):
+        if not path:
+            return
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            print("managed: could not remove %s: %r" % (path, exc), flush=True)
+
+    def _managed_recover(self):
+        """Crash recovery for managed batches.
+
+        * interrupted uploads: drop temp files and re-open failed sources;
+        * an interrupted commit leaves only HIDDEN generations (verified=0):
+          the invisible attempt is rolled back while the staged bodies stay
+          committable; a committed batch is therefore always all-or-nothing;
+        * orphan staging/published files are removed;
+        * published files of committed generations that vanished are marked
+          lost (same semantics as file sources)."""
+        with self.lock:
+            staging = [dict(r) for r in self.db.execute(
+                "SELECT * FROM managed_batch_sources").fetchall()]
+            batches = {r["batch_no"]: dict(r) for r in self.db.execute(
+                "SELECT * FROM managed_batches").fetchall()}
+            hidden = [dict(r) for r in self.db.execute(
+                "SELECT * FROM generations WHERE kind='managed' AND verified=0"
+            ).fetchall()]
+            published = [dict(r) for r in self.db.execute(
+                "SELECT gen_id, path FROM generations WHERE kind='managed'"
+            ).fetchall()]
+
+        # 1. interrupted upload temp files
+        for name in os.listdir(self.managed_staging_dir):
+            if name.endswith(".tmp"):
+                self._safe_unlink(os.path.join(self.managed_staging_dir, name))
+
+        # 2. hidden (half-published) generations: nothing was visible, so the
+        #    whole invisible attempt is discarded; the batch stays staging.
+        for g in hidden:
+            self._discard_managed_gen(g["gen_id"], g["path"])
+
+        # 3. staging files vs. database rows
+        referenced = set()
+        for s in staging:
+            b = batches.get(s["batch_no"])
+            if s["staged_path"]:
+                referenced.add(os.path.abspath(s["staged_path"]))
+                if b is None or b["state"] != MANAGED_BATCH_STAGING:
+                    # committed/aborted batches keep no staging bodies
+                    self._safe_unlink(s["staged_path"])
+                    continue
+                if not os.path.exists(s["staged_path"]):
+                    with self.lock:
+                        self.db.execute(
+                            "UPDATE managed_batch_sources SET upload_state='failed',"
+                            " staged_path=NULL, uploaded_size=NULL,"
+                            " uploaded_sha256=NULL WHERE batch_no=? AND source=?",
+                            (s["batch_no"], s["source"]))
+        for name in os.listdir(self.managed_staging_dir):
+            p = os.path.abspath(os.path.join(self.managed_staging_dir, name))
+            if p not in referenced:
+                self._safe_unlink(p)
+
+        # 4. orphan published files (no generation row)
+        kept = {os.path.abspath(r["path"]) for r in published}
+        for name in os.listdir(self.managed_pub_dir):
+            p = os.path.abspath(os.path.join(self.managed_pub_dir, name))
+            if p not in kept:
+                self._safe_unlink(p)
+
+        # 5. committed managed generations whose file is gone: mark lost
+        for g in published:
+            if not os.path.exists(g["path"]):
+                with self.lock:
+                    self.db.execute(
+                        "UPDATE generations SET state='lost' WHERE gen_id=?",
+                        (g["gen_id"],))
+
+    def get_managed_batch(self, batch_no):
+        with self.lock:
+            batch = self.db.execute(
+                "SELECT * FROM managed_batches WHERE batch_no=?",
+                (batch_no,)).fetchone()
+            if batch is None:
+                raise HTTPException(404, "unknown batch")
+            return self._batch_dict(dict(batch))
+
+    def list_managed_batches(self, limit=100):
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise HTTPException(400, "limit must be a positive integer")
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM managed_batches ORDER BY created_at DESC"
+                " LIMIT ?", (min(limit, 1000),)).fetchall()
+            return [self._batch_dict(dict(r)) for r in rows]
+
+    def _batch_dict(self, batch):
+        srcs = [dict(r) for r in self.db.execute(
+            "SELECT batch_no, source, ordinal, size, sha256, upload_state,"
+            " uploaded_size, uploaded_sha256, gen_id, seq"
+            " FROM managed_batch_sources WHERE batch_no=? ORDER BY ordinal",
+            (batch["batch_no"],)).fetchall()]
+        sources = []
+        uploaded = 0
+        for s in srcs:
+            if s["upload_state"] == MANAGED_UPLOAD_UPLOADED:
+                uploaded += 1
+            sources.append({
+                "source": s["source"], "ordinal": s["ordinal"],
+                "registered_size": s["size"], "registered_sha256": s["sha256"],
+                "upload_state": s["upload_state"],
+                "uploaded_size": s["uploaded_size"],
+                "uploaded_sha256": s["uploaded_sha256"],
+                "gen_id": s["gen_id"], "seq": s["seq"]})
+        out = {
+            "batch_no": batch["batch_no"],
+            "state": batch["state"],
+            "created_at": batch["created_at"],
+            "updated_at": batch["updated_at"],
+            "committed_at": batch["committed_at"],
+            "aborted_at": batch["aborted_at"],
+            "uploaded_sources": uploaded,
+            "total_sources": len(srcs),
+            "all_uploaded": uploaded == len(srcs) and len(srcs) > 0,
+            "sources": sources,
+        }
+        if batch["result"]:
+            out["result"] = json.loads(batch["result"])
+        return out
+
     def status(self):
         with self.lock:
             gens = [dict(r) for r in self.db.execute(
@@ -2414,16 +3234,31 @@ class LogService:
             unacked = self.db.execute(
                 "SELECT COUNT(*) AS n FROM monitor_alerts WHERE acked=0"
             ).fetchone()["n"]
+            batch_counts = {r["state"]: r["n"] for r in self.db.execute(
+                "SELECT state, COUNT(*) AS n FROM managed_batches GROUP BY state"
+            ).fetchall()}
+            staging_bytes = self.db.execute(
+                "SELECT COALESCE(SUM(uploaded_size),0) AS t"
+                " FROM managed_batch_sources"
+                " JOIN managed_batches b ON b.batch_no = managed_batch_sources.batch_no"
+                " WHERE b.state='staging'").fetchone()["t"]
         by_source = {}
+        # Managed sources are known even before their first batch is committed.
+        for name in self.managed_sources:
+            by_source[name] = {"dir": None, "managed": True, "generations": []}
         for g in gens:
             src = by_source.setdefault(g["source"], {
-                "dir": self.sources.get(g["source"]), "generations": []})
+                "dir": self.sources.get(g["source"]),
+                "managed": g["kind"] == "managed", "generations": []})
+            if "managed" not in src:
+                src["managed"] = g["kind"] == "managed"
             src["generations"].append({
                 "gen_id": g["gen_id"], "seq": g["seq"], "state": g["state"],
                 "path": g["path"], "size": g["size"],
                 "records": g["record_count"],
                 "indexed_bytes": g["indexed_bytes"],
                 "verified": bool(g["verified"]),
+                "kind": g["kind"], "batch_no": g["batch_no"],
                 "readers": self.reader_count(g["gen_id"])})
         return {
             "sources": by_source,
@@ -2434,6 +3269,11 @@ class LogService:
                 for s in subs],
             "retention": {"max_bytes": self.get_retention(),
                           "total_bytes": total},
+            "managed": {
+                "sources": sorted(self.managed_sources),
+                "batch_counts": batch_counts,
+                "staging_bytes": staging_bytes,
+            },
             "evidence": {
                 "quota_bytes": self.get_evidence_quota(),
                 "used_bytes": used_evidence,
@@ -2486,6 +3326,17 @@ class MonitorAckReq(BaseModel):
     alert_ids: list[str]
 
 
+class ManagedBodyReq(BaseModel):
+    source: str
+    size: int
+    sha256: str
+
+
+class ManagedRegisterReq(BaseModel):
+    batch_no: str
+    bodies: list[ManagedBodyReq]
+
+
 def create_app(svc: LogService) -> FastAPI:
 
     @asynccontextmanager
@@ -2513,7 +3364,7 @@ def create_app(svc: LogService) -> FastAPI:
 
     @app.post("/sources/{source}/subscribers", status_code=201)
     def subscribe(source: str, req: SubscribeReq):
-        if source not in svc.sources:
+        if not svc.known_source(source):
             raise HTTPException(404, "unknown source")
         if req.mode not in ("earliest", "tail"):
             raise HTTPException(400, "mode must be 'earliest' or 'tail'")
@@ -2525,7 +3376,7 @@ def create_app(svc: LogService) -> FastAPI:
     @app.get("/sources/{source}/stream")
     async def stream(source: str, request: Request, sub_id: str,
                      cursor: str | None = None):
-        if source not in svc.sources:
+        if not svc.known_source(source):
             raise HTTPException(404, "unknown source")
         sub = svc.get_subscriber(sub_id)
         if sub is None or sub["source"] != source:
@@ -2701,6 +3552,77 @@ def create_app(svc: LogService) -> FastAPI:
     def ack_alerts(req: MonitorAckReq):
         return {"alerts": svc.ack_monitor_alerts(req.alert_ids)}
 
+    # ----------------------------------------------------- managed HTTP sources
+
+    @app.post("/managed/batches", status_code=201)
+    def register_managed_batch(req: ManagedRegisterReq):
+        entries = [b.model_dump() for b in req.bodies]
+        info, created = svc.register_managed_batch(req.batch_no, entries)
+        return JSONResponse(status_code=201 if created else 200, content=info)
+
+    @app.get("/managed/batches")
+    def list_managed_batches(limit: int = 100):
+        return {"batches": svc.list_managed_batches(limit)}
+
+    @app.get("/managed/batches/{batch_no}")
+    def get_managed_batch(batch_no: str):
+        return svc.get_managed_batch(batch_no)
+
+    @app.put("/managed/batches/{batch_no}/sources/{source}/body")
+    async def upload_managed_body(batch_no: str, source: str, request: Request):
+        # Reject a declared oversized body before consuming the stream; a
+        # chunked body is caught by the streaming validator instead.
+        declared = request.headers.get("content-length")
+        if declared is not None:
+            try:
+                if int(declared) <= 0:
+                    raise HTTPException(400, "body must be non-empty")
+            except ValueError:
+                raise HTTPException(400, "malformed content-length")
+        q: "queue.Queue" = queue.Queue(maxsize=4)
+        SENTINEL = object()
+
+        async def pump():
+            try:
+                async for chunk in request.stream():
+                    await asyncio.get_running_loop().run_in_executor(
+                        None, q.put, chunk)
+            except Exception as exc:  # client disconnect / transport error
+                await asyncio.get_running_loop().run_in_executor(
+                    None, q.put, exc)
+                return
+            await asyncio.get_running_loop().run_in_executor(
+                None, q.put, SENTINEL)
+
+        task = asyncio.create_task(pump())
+
+        def chunks():
+            while True:
+                item = q.get()
+                if item is SENTINEL:
+                    return
+                if isinstance(item, Exception):
+                    raise HTTPException(400, "error reading request body: %r"
+                                        % (item,))
+                yield item
+
+        try:
+            info = await asyncio.to_thread(
+                svc.upload_managed_body, batch_no, source, chunks())
+        finally:
+            task.cancel()
+        return info
+
+    @app.post("/managed/batches/{batch_no}/commit")
+    def commit_managed_batch(batch_no: str):
+        result, created = svc.commit_managed_batch(batch_no)
+        return JSONResponse(status_code=201 if created else 200, content=result)
+
+    @app.post("/managed/batches/{batch_no}/abort")
+    def abort_managed_batch(batch_no: str):
+        info, _aborted = svc.abort_managed_batch(batch_no)
+        return info
+
     return app
 
 
@@ -2725,6 +3647,13 @@ def main(argv=None):
                     help="streaming chunk size for sealing/downloads")
     ap.add_argument("--seal-ready-timeout", type=float, default=30.0,
                     help="how long sealing waits for close-proof re-verification")
+    ap.add_argument("--managed-source", action="append", default=[],
+                    metavar="NAME",
+                    help="name of a managed log source written over HTTP in "
+                         "batches (repeatable; the service configures the name)")
+    ap.add_argument("--managed-dir", default=None,
+                    help="directory for managed batch staging/published bodies "
+                         "(default: <db dir>/managed)")
     args = ap.parse_args(argv)
 
     sources = {}
@@ -2741,12 +3670,15 @@ def main(argv=None):
         if logname:
             log_names[name] = logname
 
+    managed_sources = [n.strip() for n in args.managed_source if n.strip()]
     svc = LogService(sources, args.db, scan_interval=args.scan_interval,
                      log_names=log_names,
                      evidence_dir=args.evidence_dir,
                      evidence_max_bytes=args.evidence_max_bytes,
                      evidence_chunk=args.evidence_chunk_bytes,
-                     seal_ready_timeout=args.seal_ready_timeout)
+                     seal_ready_timeout=args.seal_ready_timeout,
+                     managed_sources=managed_sources,
+                     managed_dir=args.managed_dir)
     if args.retention_max_bytes is not None:
         svc.set_retention(args.retention_max_bytes)
     app = create_app(svc)

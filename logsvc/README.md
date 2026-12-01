@@ -7,7 +7,8 @@
 - **`service.py`** — FastAPI + SQLite 主服务。追随目录中积存的各代文件，
   以真实流式 HTTP（NDJSON）向订阅者交付记录，提供确认、失效与状态接口，
   并按保留上限实际删除旧代文件；还提供跨来源的**请求超时监控**（见
-  「请求超时监控」）。
+  「请求超时监控」），以及经 HTTP 批次写入、整批共同可见的**托管日志来源**
+  （见「托管日志来源」）。
 
 两进程通过日志目录内的 `registry.sqlite`（写进程单方面发布）解耦；
 主服务另有独立的服务库（游标、订阅者、记录索引）。
@@ -58,6 +59,12 @@
 | `GET /evidence/{ticket}/download` | 下载已封存工单的 tar 包（清单 + 原始字节） |
 | `DELETE /evidence/{ticket}` | 删除终态工单，释放证据配额（工单号永久作废） |
 | `PUT /admin/evidence-quota` | `{"max_bytes": N\|null}` 设定证据字节配额 |
+| `POST /managed/batches` | 登记一个托管批次（见「托管日志来源」） |
+| `GET /managed/batches?limit=` | 列出批次（按创建时间倒序） |
+| `GET /managed/batches/{batch}` | 按批次号查状态（各来源登记值/上传状态/发布结果） |
+| `PUT /managed/batches/{batch}/sources/{s}/body` | 上传某来源正文（原始字节流，见下） |
+| `POST /managed/batches/{batch}/commit` | 整批提交（全部正文到齐才成功） |
+| `POST /managed/batches/{batch}/abort` | 撤销未提交批次并释放暂存正文 |
 
 失效或进度丢失时返回 `410`，body 为
 `{"detail":{"error":"progress_lost","earliest_available":{"seq":N,"gen_id":"..."}}}`，
@@ -117,6 +124,83 @@ POST /evidence
 
 `DELETE /evidence/{ticket_no}` 仅对终态（`sealed`/`failed`）工单有效，用于
 释放配额；删除会真正移除封存包，工单号保留为墓碑。
+
+## 托管日志来源（HTTP 写入的批次）
+
+文件来源由独立写进程产生；**托管来源**则完全经 HTTP 写入，来源名由服务配置
+（`--managed-source NAME`，可重复；正文存放目录 `--managed-dir`，默认在
+`<db 目录>/managed` 下，`staging/` 放暂存正文、`published/` 放发布后的不可变
+正文）。一次发布操作跨多个来源登记为一个**批次**，只有整批正文交齐并提交后，
+订阅者才能读到这些记录——提交是所有参与来源的**共同可见边界**。
+
+### 生命周期与接口
+
+1. **登记** `POST /managed/batches`
+
+   ```json
+   {"batch_no": "rel-2026-11-30-01",
+    "bodies": [
+      {"source": "gateway-audit", "size": 1234, "sha256": "…64 位十六进制…"},
+      {"source": "billing-audit", "size": 567,  "sha256": "…"}]}
+   ```
+
+   - 至少两个**已配置的托管来源**，每来源在批内唯一；各自给出正文精确字节数
+     与全文 SHA-256。`201` 新建，`200` 同批次号同登记（顺序无关，按规范化
+     内容比较）的幂等重试；同批次号改登记内容返回 `409`。批次号一旦进入
+     终态（已提交/已撤销）即成为墓碑，**永不可复用**。
+2. **分别上传** `PUT /managed/batches/{batch}/sources/{source}/body`
+
+   请求体即原始日志字节（支持 `Transfer-Encoding: chunked`，服务端流式落盘，
+   内存占用有界，正文可大于服务内存）。逐来源独立上传，校验规则：
+
+   - 非空、严格 UTF-8；
+   - 逐行以换行符结束（最后一行也必须有 LF，不存在无换行尾记录）；
+   - 单行最多 64 KiB，**含换行符**；
+   - 总字节数与 SHA-256 必须与登记完全一致（超长 `413`，其余格式/摘要不符
+     `400`）。
+
+   中断或校验失败的上传不计入交齐（来源回到 `pending`/`failed`），可重传；
+   已成功的上传不可变，重传相同正文幂等、不同正文被拒且不覆盖原正文。
+   登记与上传都**不创建任何代次**，因此订阅者读不到、tail 订阅位置也不动。
+3. **查状态** `GET /managed/batches/{batch}`：批次 `state`
+   （`staging`/`committed`/`aborted`）、各来源 `upload_state`
+   （`pending`/`uploaded`/`failed`）、登记值与实际上传摘要、以及提交后的
+   稳定发布结果。
+4. **提交** `POST /managed/batches/{batch}/commit`
+
+   仅当全部来源正文到齐才成功（否则 `409`，可继续上传后再提交，已到齐的
+   正文不受影响）。提交分两阶段：先为每个来源建立**隐藏代次**
+   （`verified=0`，订阅者不可见）并分块建立行索引，再用**一个事务**把所有
+   代次同时置为可见并把批次标记为 `committed`。因此崩溃只会回滚整次不可见
+   尝试，绝不可能只恢复一个批次的一部分。成功后重试提交返回**同一发布结果**
+   （`200`），不会再次追加记录。
+5. **撤销** `POST /managed/batches/{batch}/abort`：仅适用于未提交批次，
+   释放其全部暂存正文（幂等）；已提交批次撤销返回 `409`。
+
+### 交付、并发与崩溃语义
+
+- 托管来源沿用现有订阅、持游标续读、确认、失效、取证与状态接口；监控的
+  gateway/backend 仍只接受文件来源。
+- 每个来源按**批次提交顺序**交付（代次 `seq` 持久单调、不复用），批内按
+  原文行顺序（代内 `idx`），记录携带稳定的代次身份与原文内字节区间
+  `{gen_id, seq, idx, start, end}`。
+- 重试、并发提交与撤销由每批次锁加 `BEGIN IMMEDIATE` 串行化，终态唯一：
+  提交与撤销竞争时必有一方得到 `409`，并发提交只产生一代、所有调用方拿到
+  同一份结果。
+- 进程重启后：已成功上传的暂存正文仍可提交（半成品 `.tmp` 被清理、缺文件的
+  来源回到待上传）；已提交批次的代次保持已核验、发布结果不变，绝不部分恢复；
+  中断在可见性事务之前的隐藏代次被整体回滚，批次仍是 `staging`。
+- 批次未提交期间，其它批次可独立登记、上传与发布。
+
+### 保留回收
+
+现有保留上限计入托管来源的**已发布**正文（暂存正文单独统计于
+`/status` 的 `managed.staging_bytes`，不计入保留量）。回收规则与文件来源
+一致且**按来源独立决策**：仅当该来源所有有效订阅者都已确认越过、且没有 HTTP
+响应正在读取该代次时才真正删除正文文件；满足条件且有保留压力时，即使另一
+来源还要读同一批次，本来源的正文也会释放。回收不改变批次的提交结果，订阅者
+也不会读到重复记录（已回收位置的旧游标按既有语义得到 `410 progress_lost`）。
+
 
 ## 保留回收与失效
 
@@ -233,8 +317,12 @@ pip install -r requirements.txt
 # 另有 marker <round> / watermark <round> <ms> 便于驱动监控协议）
 python writer.py --dir /var/log/myapp --name app.log
 
-# 主服务（--source 可重复；可选 :LOGNAME 钉扎固定文件名）
+# 主服务（--source 可重复；可选 :LOGNAME 钉扎固定文件名；
+# --managed-source 可重复，声明经 HTTP 批次写入的托管来源名）
 python service.py --source main=/var/log/myapp:app.log \
+                  --managed-source gateway-audit \
+                  --managed-source billing-audit \
+                  --managed-dir /var/lib/logsvc/managed \
                   --db /var/lib/logsvc/svc.sqlite --port 8000 \
                   --evidence-dir /var/lib/logsvc/evidence \
                   --evidence-max-bytes 1073741824
@@ -248,6 +336,13 @@ python service.py --source main=/var/log/myapp:app.log \
 - `--evidence-chunk-bytes N` — 封存/校验流式分块大小（默认 1 MiB）。
 - `--seal-ready-timeout S` — 重启后等待关闭证明重新核验的最长秒数
   （默认 30）。
+
+托管来源相关参数：
+
+- `--managed-source NAME` — 声明一个托管来源名（可重复；与文件来源名不得
+  冲突）。未声明的名字不能登记批次或订阅。
+- `--managed-dir DIR` — 暂存/发布正文目录（默认 `<db 所在目录>/managed`，
+  下分 `staging/` 与 `published/`）。
 
 ## 测试
 
@@ -274,6 +369,17 @@ python -m pytest tests/ -q
 与改参/运行中冲突、轮转与服务重启续判（不重复告警、已确认保持）、回收
 保留未读记录且告警照常产生、无法核验代次导致缺口、以及订阅/取证接口
 行为不变。
+
+`tests/test_managed_unit.py`（进程内，确定性）与 `tests/test_managed_http.py`
+（真实 uvicorn 子进程）覆盖托管来源：登记幂等与改内容冲突、批次号终态墓碑
+不可复用、至少两来源与来源唯一性、上传的非空/UTF-8/换行/64 KiB 行/字节数/
+SHA-256 校验与失败可重传、已上传正文不可变、未到齐提交失败后可继续上传、
+撤销仅适用未提交批次并释放暂存、并发提交/撤销唯一终态且只产一代、提交为
+共同可见边界（登记/上传对订阅者与 tail 位置不可见）、按提交顺序与原文行序
+交付且代次身份与字节区间稳定、游标续读/确认/失效/410、按来源独立回收（另一
+来源仍读同批也可释放、不产生重复、发布结果不变）、取证可选托管记录、
+有界内存流式上传与大于内存的正文、以及重启后暂存仍可提交、已提交不部分
+恢复、中断提交的隐藏代次整体回滚。
 
 ## 明确不处理的情形
 
